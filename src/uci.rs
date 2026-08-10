@@ -2,9 +2,9 @@ mod command;
 mod response;
 
 pub use command::{UciCommand, GoParams};
-pub use response::{UciResponse, InfoLine};
+pub use response::{UciResponse};
 
-use crate::engine::Engine;
+use crate::{engine::Engine};
 use std::io::{self, BufRead, Write};
 
 pub struct UciHandler {
@@ -43,10 +43,9 @@ impl UciHandler {
             UciCommand::Go(params) => {
                 let result = self.engine.go(params);
                 self.send(UciResponse::BestMove {
-                    //mv: result.best_move,
-                    //ponder: result.ponder_move,
-                    mv: "a7a6".to_owned(),
-                    ponder: Some("a2a3".to_owned()),
+                    mv: result.best_move,
+                    ponder: result.ponder_move,
+                    //ponder: Some("a2a3".to_owned()),
                 });
             }
             UciCommand::Stop => self.engine.stop(),

@@ -1,8 +1,10 @@
 use crate::board::Board;
+use crate::context::Ctx;
 use crate::uci::GoParams;
 
 pub struct Engine {
     board: Board,
+    ctx: Ctx,
     // search_state, transposition table, options, etc. go here
 }
 
@@ -13,7 +15,10 @@ pub struct SearchResult {
 
 impl Engine {
     pub fn new() -> Self {
-        Self { board: Board::startpos() }
+        Self {
+            board: Board::startpos(),
+            ctx: Ctx::init(),
+        }
     }
 
     pub fn new_game(&mut self) {
@@ -29,7 +34,7 @@ impl Engine {
 
     pub fn go(&mut self, params: GoParams) -> SearchResult {
         // delegate to search module
-        let best_move = crate::search::Search::find_best_move(&self.board, &params);
+        let best_move = crate::search::Search::find_best_move(&self.board, &params, &self.ctx);
         SearchResult { best_move, ponder_move: None }
     }
 

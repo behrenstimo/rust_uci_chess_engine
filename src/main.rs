@@ -1,4 +1,5 @@
 mod board;
+mod context;
 mod engine;
 mod movegen;
 mod search;

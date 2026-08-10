@@ -21,7 +21,8 @@ impl std::fmt::Display for UciResponse {
         match self {
             UciResponse::Id { name, author } => {
                 writeln!(f, "id name {name}")?;
-                write!(f, "id author {author}")
+                write!(f, "id author {author}")?;
+                Ok(())
             }
             UciResponse::UciOk => write!(f, "uciok"),
             UciResponse::ReadyOk => write!(f, "readyok"),
