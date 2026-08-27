@@ -46,7 +46,7 @@ impl Move {
 
     #[inline(always)]
     pub fn captured(self) -> PieceType {
-        ((self.0 >> 20) & 0xF) as PieceType
+        ((self.0 >> 20) & 0b111) as PieceType
     }
 
     #[inline(always)]
@@ -101,7 +101,7 @@ impl Move {
         result.push((b'a' + to % 8) as char);
         result.push((b'1' + to / 8) as char);
 
-        match self.flags() {
+        match self.flags() & PROMOTION_MASK {
             PROMOTE_KNIGHT => result.push('n'),
             PROMOTE_BISHOP => result.push('b'),
             PROMOTE_ROOK   => result.push('r'),

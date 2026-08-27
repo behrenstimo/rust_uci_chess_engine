@@ -3,7 +3,7 @@ pub use chess_engine::uci;
 
 const STARTPOS_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 const PROMOTION_FEN: &str = "8/P7/8/8/8/8/8/4K2k w - - 0 1";
-const PROMOTION_CAPTURE_FEN: &str = "1k6/1P6/8/8/8/8/8/6K1 w - - 0 1";
+const PROMOTION_CAPTURE_FEN: &str = "1r6/P7/8/8/8/8/8/4K2k w - - 0 1";
 const NO_MOVES: Vec<String> = Vec::new();
 
 #[test]
@@ -41,10 +41,10 @@ fn promotion() {
 
 #[test]
 fn promotion_capture() {
-    test_sequence(PROMOTION_CAPTURE_FEN, &["b7a8q"]);
-    test_sequence(PROMOTION_CAPTURE_FEN, &["b7a8r"]);
-    test_sequence(PROMOTION_CAPTURE_FEN, &["b7a8b"]);
-    test_sequence(PROMOTION_CAPTURE_FEN, &["b7a8n"]);
+    test_sequence(PROMOTION_CAPTURE_FEN, &["a7b8q"]);
+    test_sequence(PROMOTION_CAPTURE_FEN, &["a7b8r"]);
+    test_sequence(PROMOTION_CAPTURE_FEN, &["a7b8b"]);
+    test_sequence(PROMOTION_CAPTURE_FEN, &["a7b8n"]);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

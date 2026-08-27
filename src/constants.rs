@@ -32,6 +32,7 @@ pub const PAWN_ATTACKS_LEFT:  u64 = !FILE_A;
 pub const PAWN_ATTACKS_RIGHT: u64 = !FILE_H;
 
 pub type Flag = u8;
+pub const PROMOTION_MASK: Flag = 0b0000_0111;
 pub const PROMOTE_QUEEN:  Flag = 0b0000_0100;
 pub const PROMOTE_ROOK:   Flag = 0b0000_0101;
 pub const PROMOTE_BISHOP: Flag = 0b0000_0110;

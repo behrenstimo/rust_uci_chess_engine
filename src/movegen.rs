@@ -19,7 +19,6 @@ pub fn generate_moves(ctx: &Ctx, board: &Board, moves: &mut MoveList) {
     generate_queens(ctx, board, moves);
     generate_king(ctx, board, moves);
     generate_castling(ctx, board, moves);
-    println!("Legal Moves: {}", moves.len);
 }
 
 fn generate_white_pawns(board: &Board, moves: &mut MoveList) {
