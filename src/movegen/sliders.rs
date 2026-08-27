@@ -203,7 +203,7 @@ fn rook_attacks_slow(sq: usize, occ: u64) -> u64 {
         while r >= 0 && r < 8 && f >= 0 && f < 8 {
             let s = (r * 8 + f) as usize;
             attacks |= 1u64 << s;
-            if occ & (1u64 << s) != 0 { break; } // blocked
+            if occ & (1u64 << s) != 0 { break; }
             r += dr; f += df;
         }
     }
@@ -220,7 +220,7 @@ fn bishop_attacks_slow(sq: usize, occ: u64) -> u64 {
         while r >= 0 && r < 8 && f >= 0 && f < 8 {
             let s = (r * 8 + f) as usize;
             attacks |= 1u64 << s;
-            if occ & (1u64 << s) != 0 { break; } // blocked
+            if occ & (1u64 << s) != 0 { break; }
             r += dr; f += df;
         }
     }

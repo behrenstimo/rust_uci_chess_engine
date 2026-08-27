@@ -1,6 +1,6 @@
 use rand::Rng;
 
-use crate::{board::Board, context::Ctx, movegen::{Move, MoveList, generate_moves}, uci::GoParams};
+use crate::{board::Board, context::Ctx, movegen::{generate_moves, moves::{Move, MoveList}}, uci::GoParams};
 
 pub struct Search {
 

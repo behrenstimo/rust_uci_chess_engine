@@ -1,9 +1,4 @@
-mod board;
-mod context;
-mod engine;
-mod movegen;
-mod search;
-mod uci;
+use chess_engine::*;
 
 fn main() {
     uci::UciHandler::new().run();

@@ -1,5 +1,7 @@
 use crate::board::Board;
 use crate::context::Ctx;
+use crate::movegen::generate_moves;
+use crate::movegen::moves::MoveList;
 use crate::uci::GoParams;
 
 pub struct Engine {
@@ -50,5 +52,13 @@ impl Engine {
             "Threads" => { /* configure threads */ }
             _ => {}
         }
+    }
+
+    pub fn get_board(&mut self) -> &mut Board {
+        &mut self.board
+    }
+
+    pub fn get_legal_moves(&mut self, moves: &mut MoveList) {
+        generate_moves(&self.ctx, &self.board, moves);
     }
 }
