@@ -1,6 +1,6 @@
 use crate::board::Board;
 use crate::context::Ctx;
-use crate::movegen::generate_moves;
+use crate::movegen::generate_legal_moves;
 use crate::movegen::moves::MoveList;
 use crate::uci::GoParams;
 
@@ -59,6 +59,6 @@ impl Engine {
     }
 
     pub fn get_legal_moves(&mut self, moves: &mut MoveList) {
-        generate_moves(&self.ctx, &self.board, moves);
+        generate_legal_moves(&self.ctx, &self.board, moves);
     }
 }

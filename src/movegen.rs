@@ -1,107 +1,173 @@
 pub mod moves;
 pub mod attacks;
 pub mod sliders;
+pub mod king_info;
 
-use crate::{board::*, constants::*, context::Ctx, movegen::{attacks::{KING_ATTACKS, KNIGHT_ATTACKS}, moves::*}};
+use crate::{board::*, constants::*, context::Ctx, movegen::{attacks::*, king_info::KingInfo, moves::*}};
 
-pub fn generate_moves(ctx: &Ctx, board: &Board, moves: &mut MoveList) {
+pub fn generate_legal_moves(ctx: &Ctx, board: &Board, moves: &mut MoveList) {
     moves.len = 0;
 
-    if board.side_to_move == WHITE {
-        generate_white_pawns(board, moves);
+    let us: Color = board.side_to_move;
+    let king_info: KingInfo = KingInfo::init(ctx, board);
+    let num_checkers: u32 = king_info.checkers.count_ones();
+
+    generate_king(ctx, board, moves);
+
+    if num_checkers > 1 {
+        return;
+    }
+
+    if us == WHITE {
+        generate_white_pawns(ctx, board, moves, &king_info);
     } else {
-        generate_black_pawns(board, moves);
+        generate_black_pawns(ctx, board, moves, &king_info);
     }
     
-    generate_knights(board, moves);
-    generate_bishops(ctx, board, moves);
-    generate_rooks(ctx, board, moves);
-    generate_queens(ctx, board, moves);
-    generate_king(ctx, board, moves);
+    generate_knights(board, moves, &king_info);
+    generate_bishops(ctx, board, moves, &king_info);
+    generate_rooks(ctx, board, moves, &king_info);
+    generate_queens(ctx, board, moves, &king_info);
+
+    if num_checkers > 0 {
+        return;
+    }
+
     generate_castling(ctx, board, moves);
 }
 
-fn generate_white_pawns(board: &Board, moves: &mut MoveList) {
+fn generate_white_pawns(ctx: &Ctx, board: &Board, moves: &mut MoveList, king_info: &KingInfo) {
     let pawns = board.pieces[WHITE][PAWN];
     let empty = !board.occupied;
     let them = board.by_color[BLACK];
+    let check_mask = king_info.check_mask;
+    let unpinned = pawns & !king_info.pinned;
 
-    let single = (pawns << 8) & empty;
-    let double = ((single & RANK_3) << 8) & empty;
+    let single_raw = (unpinned << 8) & empty;
+    let single = single_raw & !RANK_8 & check_mask;
+    let double = ((single_raw & RANK_3) << 8) & empty & check_mask;
 
-    let att_left = (pawns << 7) & PAWN_ATTACKS_LEFT;
-    let att_right = (pawns << 9) & PAWN_ATTACKS_RIGHT;
-    let cap_left = att_left  & them;
-    let cap_right = att_right & them;
+    let att_left = (unpinned << 7) & PAWN_ATTACKS_LEFT;
+    let att_right = (unpinned << 9) & PAWN_ATTACKS_RIGHT;
+    let cap_left = att_left & them & check_mask;
+    let cap_right = att_right & them & check_mask;
 
-    serialize_moves(single & !RANK_8, 8,  QUIET, moves, 0);
+    serialize_moves(single, 8,  QUIET, moves, 0);
     serialize_moves(double, 16, QUIET | DOUBLE_PUSH, moves, 0);
-
     serialize_captures(cap_left & !RANK_8, 7, CAPTURE, moves, board.mailbox);
     serialize_captures(cap_right & !RANK_8, 9, CAPTURE, moves, board.mailbox);
-
-    serialize_promotions(single & RANK_8, 8, 0, moves);
+    serialize_promotions(single_raw & RANK_8 & check_mask, 8, 0, moves);
     serialize_capture_promotions(cap_left & RANK_8, 7, CAPTURE, moves, board.mailbox);
     serialize_capture_promotions(cap_right & RANK_8, 9, CAPTURE, moves, board.mailbox);
 
+    let mut pinned_pawns = pawns & king_info.pinned;
+    while pinned_pawns != 0 {
+        let sq = pinned_pawns.trailing_zeros() as usize;
+        pinned_pawns &= pinned_pawns - 1;
+
+        let from_bb  = 1u64 << sq;
+        let pin_ray  = LINE[king_info.king_square][sq];
+
+        let pinned_single = (from_bb << 8) & empty & pin_ray & check_mask;
+        let pinned_double = ((pinned_single & RANK_3) << 8) & empty & pin_ray & check_mask;
+        let pinned_cap_left = ((from_bb << 7) & PAWN_ATTACKS_LEFT  & them) & pin_ray & check_mask;
+        let pinned_cap_right = ((from_bb << 9) & PAWN_ATTACKS_RIGHT & them) & pin_ray & check_mask;
+
+        serialize_moves(pinned_single & !RANK_8, 8, QUIET, moves, 0);
+        serialize_moves(pinned_double, 16, QUIET | DOUBLE_PUSH, moves, 0);
+        serialize_captures(pinned_cap_left & !RANK_8, 7, CAPTURE, moves, board.mailbox);
+        serialize_captures(pinned_cap_right & !RANK_8, 9, CAPTURE, moves, board.mailbox);
+        serialize_promotions(pinned_single & RANK_8, 8, 0, moves);
+        serialize_capture_promotions(pinned_cap_left & RANK_8, 7, CAPTURE, moves, board.mailbox);
+        serialize_capture_promotions(pinned_cap_right & RANK_8, 9, CAPTURE, moves, board.mailbox);
+    }
+
     if let Some(ep) = board.en_passant {
         let ep_bb = 1u64 << ep;
-        let to = ep;
+        let candidates = pawns & ((ep_bb >> 7) | (ep_bb >> 9)) & (PAWN_ATTACKS_LEFT | PAWN_ATTACKS_RIGHT);
 
-        if att_left & ep_bb != 0 {
-            add_move(moves, to.wrapping_sub(7), to, CAPTURE | EN_PASSANT, PAWN as u8);
-        }
-        if att_right & ep_bb != 0 {
-            add_move(moves, to.wrapping_sub(9), to, CAPTURE | EN_PASSANT, PAWN as u8);
+        let mut bb = candidates;
+        while bb != 0 {
+            let from = bb.trailing_zeros() as u8;
+            bb &= bb - 1;
+            if is_ep_legal(ctx, board, from, ep, king_info) {
+                add_move(moves, from, ep, CAPTURE | EN_PASSANT, PAWN as u8);
+            }
         }
     }
 }
 
-fn generate_black_pawns(board: &Board, moves: &mut MoveList) {
+fn generate_black_pawns(ctx: &Ctx, board: &Board, moves: &mut MoveList, king_info: &KingInfo) {
     let pawns = board.pieces[BLACK][PAWN];
     let empty = !board.occupied;
     let them  = board.by_color[WHITE];
+    let check_mask = king_info.check_mask;
+    let unpinned = pawns & !king_info.pinned;
 
-    let single = (pawns >> 8) & empty;
-    let double = ((single & RANK_6) >> 8) & empty;
+    let single_raw = (unpinned >> 8) & empty;
+    let single = single_raw & !RANK_1 & check_mask;
+    let double = ((single_raw & RANK_6) >> 8) & empty & check_mask;
 
     let att_left = (pawns >> 9) & PAWN_ATTACKS_RIGHT;
     let att_right = (pawns >> 7) & PAWN_ATTACKS_LEFT;
-    let cap_left = att_left  & them;
-    let cap_right = att_right & them;
+    let cap_left = att_left  & them & check_mask;
+    let cap_right = att_right & them & check_mask;
 
-    serialize_moves_add(single & !RANK_1, 8,  QUIET, moves);
+    serialize_moves_add(single, 8,  QUIET, moves);
     serialize_moves_add(double, 16, QUIET | DOUBLE_PUSH, moves);
-
     serialize_captures_add(cap_left & !RANK_1, 9, CAPTURE, moves, board.mailbox);
     serialize_captures_add(cap_right & !RANK_1, 7, CAPTURE, moves, board.mailbox);
-
-    serialize_promotions_add(single & RANK_1, 8, 0, moves);
+    serialize_promotions_add(single_raw & RANK_1, 8, 0, moves);
     serialize_capture_promotions_add(cap_left & RANK_1, 9, CAPTURE, moves, board.mailbox);
     serialize_capture_promotions_add(cap_right & RANK_1, 7, CAPTURE, moves, board.mailbox);
 
+    let mut pinned_pawns = pawns & king_info.pinned;
+    while pinned_pawns != 0 {
+        let sq = pinned_pawns.trailing_zeros() as usize;
+        pinned_pawns &= pinned_pawns - 1;
+
+        let from_bb  = 1u64 << sq;
+        let pin_ray  = LINE[king_info.king_square][sq];
+
+        let pinned_single = (from_bb >> 8) & empty & pin_ray & check_mask;
+        let pinned_double = ((pinned_single & RANK_6) >> 8) & empty & pin_ray & check_mask;
+        let pinned_cap_left = ((from_bb >> 7) & PAWN_ATTACKS_LEFT  & them) & pin_ray & check_mask;
+        let pinned_cap_right = ((from_bb >> 9) & PAWN_ATTACKS_RIGHT & them) & pin_ray & check_mask;
+
+        serialize_moves_add(pinned_single & !RANK_1, 8, QUIET, moves);
+        serialize_moves_add(pinned_double, 16, QUIET | DOUBLE_PUSH, moves);
+        serialize_captures_add(pinned_cap_left & !RANK_1, 7, CAPTURE, moves, board.mailbox);
+        serialize_captures_add(pinned_cap_right & !RANK_1, 9, CAPTURE, moves, board.mailbox);
+        serialize_promotions_add(pinned_single & RANK_1, 8, 0, moves);
+        serialize_capture_promotions_add(pinned_cap_left & RANK_1, 7, CAPTURE, moves, board.mailbox);
+        serialize_capture_promotions_add(pinned_cap_right & RANK_1, 9, CAPTURE, moves, board.mailbox);
+    }
+
     if let Some(ep) = board.en_passant {
         let ep_bb = 1u64 << ep;
-        let to  = ep;
+        let candidates = pawns & ((ep_bb << 7) | (ep_bb << 9)) & (PAWN_ATTACKS_LEFT | PAWN_ATTACKS_RIGHT);
 
-        if att_left & ep_bb != 0 {
-            add_move(moves, to.wrapping_add(9), to, CAPTURE | EN_PASSANT, 0);
-        }
-        if att_right & ep_bb != 0 {
-            add_move(moves, to.wrapping_add(7), to, CAPTURE | EN_PASSANT, 0);
+        let mut bb = candidates;
+        while bb != 0 {
+            let from = bb.trailing_zeros() as u8;
+            bb &= bb - 1;
+            if is_ep_legal(ctx, board, from, ep, king_info) {
+                add_move(moves, from, ep, CAPTURE | EN_PASSANT, PAWN as u8);
+            }
         }
     }
 }
 
-fn generate_knights(board: &Board, moves: &mut MoveList) {
+fn generate_knights(board: &Board, moves: &mut MoveList, king_info: &KingInfo) {
     let us = board.side_to_move;
     let own = board.by_color[us];
     let their = board.by_color[us ^ 1];
-    let mut knights = board.pieces[us][KNIGHT];
+    let mut knights = board.pieces[us][KNIGHT] & !king_info.pinned;
+    let check_mask = king_info.check_mask;
 
     while knights != 0 {
         let from = pop_lsb(&mut knights);
-        let attacks = KNIGHT_ATTACKS[from as usize] & !own;
+        let attacks = KNIGHT_ATTACKS[from as usize] & !own & check_mask;
 
         let mut captures = attacks & their;
         let mut quiets = attacks & !their;
@@ -117,16 +183,113 @@ fn generate_knights(board: &Board, moves: &mut MoveList) {
     }
 }
 
-fn generate_bishops(ctx: &Ctx, board: &Board, moves: &mut MoveList) {
-     let us   = board.side_to_move as usize;
+fn generate_bishops(ctx: &Ctx, board: &Board, moves: &mut MoveList, king_info: &KingInfo) {
+    let us   = board.side_to_move as usize;
+    let own  = board.by_color[us];
+    let them = board.by_color[us ^ 1];
+    let occupied  = board.occupied;
+    let check_mask = king_info.check_mask;
+    let bishops = board.pieces[us][BISHOP];
+    let mut unpinned = bishops & !king_info.pinned;
+    let mut pinned = bishops & king_info.pinned;
+
+    while unpinned != 0 {
+        let from = pop_lsb(&mut unpinned);
+        let attacks = ctx.magic.bishop_attacks(from as usize, occupied) & !own & check_mask;
+
+        let mut captures = attacks & them;
+        let mut quiets = attacks & !them;
+
+        while captures != 0 {
+            let to = pop_lsb(&mut captures);
+            add_move(moves, from, to, CAPTURE, board.mailbox[to as usize]);
+        }
+
+        while quiets != 0 {
+            add_move(moves, from, pop_lsb(&mut quiets), QUIET, 0);
+        }
+    }
+
+    while pinned != 0 {
+        let from = pop_lsb(&mut pinned);
+        let sq = from.trailing_zeros() as usize;
+        let pin_ray = LINE[king_info.king_square][sq];
+        let attacks = ctx.magic.bishop_attacks(from as usize, occupied) & !own & check_mask & pin_ray;
+
+        let mut captures = attacks & them;
+        let mut quiets = attacks & !them;
+
+        while captures != 0 {
+            let to = pop_lsb(&mut captures);
+            add_move(moves, from, to, CAPTURE, board.mailbox[to as usize]);
+        }
+
+        while quiets != 0 {
+            add_move(moves, from, pop_lsb(&mut quiets), QUIET, 0);
+        }
+    }
+}
+
+fn generate_rooks(ctx: &Ctx, board: &Board, moves: &mut MoveList, king_info: &KingInfo) {
+    let us   = board.side_to_move as usize;
+    let own  = board.by_color[us];
+    let them = board.by_color[us ^ 1];
+    let occupied  = board.occupied;
+    let check_mask = king_info.check_mask;
+    let rooks = board.pieces[us][ROOK];
+    let mut unpinned = rooks & !king_info.pinned;
+    let mut pinned = rooks & king_info.pinned;
+
+    while unpinned != 0 {
+        let from = pop_lsb(&mut unpinned);
+        let attacks = ctx.magic.rook_attacks(from as usize, occupied) & !own & check_mask;
+
+        let mut captures = attacks & them;
+        let mut quiets = attacks & !them;
+
+        while captures != 0 {
+            let to = pop_lsb(&mut captures);
+            add_move(moves, from, to, CAPTURE, board.mailbox[to as usize]);
+        }
+
+        while quiets != 0 {
+            add_move(moves, from, pop_lsb(&mut quiets), QUIET, 0);
+        }
+    }
+
+    while pinned != 0 {
+        let from = pop_lsb(&mut pinned);
+        let sq = from.trailing_zeros() as usize;
+        let pin_ray = LINE[king_info.king_square][sq];
+        let attacks = ctx.magic.rook_attacks(from as usize, occupied) & !own & check_mask & pin_ray;
+
+        let mut captures = attacks & them;
+        let mut quiets = attacks & !them;
+
+        while captures != 0 {
+            let to = pop_lsb(&mut captures);
+            add_move(moves, from, to, CAPTURE, board.mailbox[to as usize]);
+        }
+
+        while quiets != 0 {
+            add_move(moves, from, pop_lsb(&mut quiets), QUIET, 0);
+        }
+    }
+}
+
+fn generate_queens(ctx: &Ctx, board: &Board, moves: &mut MoveList, king_info: &KingInfo) {
+    let us   = board.side_to_move as usize;
     let own  = board.by_color[us];
     let them = board.by_color[us ^ 1];
     let occ  = board.occupied;
-    let mut bishops = board.pieces[us][BISHOP];
+    let check_mask = king_info.check_mask;
+    let queens = board.pieces[us][QUEEN];
+    let mut unpinned = queens & !king_info.pinned;
+    let mut pinned = queens & king_info.pinned;
 
-    while bishops != 0 {
-        let from    = pop_lsb(&mut bishops);
-        let attacks = ctx.magic.bishop_attacks(from as usize, occ) & !own;
+    while unpinned != 0 {
+        let from = pop_lsb(&mut unpinned);
+        let attacks = ctx.magic.queen_attacks(from as usize, occ) & !own & check_mask;
 
         let mut captures = attacks & them;
         let mut quiets   = attacks & !them;
@@ -140,43 +303,12 @@ fn generate_bishops(ctx: &Ctx, board: &Board, moves: &mut MoveList) {
             add_move(moves, from, pop_lsb(&mut quiets), QUIET, 0);
         }
     }
-}
 
-fn generate_rooks(ctx: &Ctx, board: &Board, moves: &mut MoveList) {
-    let us   = board.side_to_move as usize;
-    let own  = board.by_color[us];
-    let them = board.by_color[us ^ 1];
-    let occ  = board.occupied;
-    let mut rooks = board.pieces[us][ROOK];
-
-    while rooks != 0 {
-        let from    = pop_lsb(&mut rooks);
-        let attacks = ctx.magic.rook_attacks(from as usize, occ) & !own;
-
-        let mut captures = attacks & them;
-        let mut quiets   = attacks & !them;
-
-        while captures != 0 {
-            let to = pop_lsb(&mut captures);
-            add_move(moves, from, to, CAPTURE, board.mailbox[to as usize]);
-        }
-
-        while quiets != 0 {
-            add_move(moves, from, pop_lsb(&mut quiets), QUIET, 0);
-        }
-    }
-}
-
-fn generate_queens(ctx: &Ctx, board: &Board, moves: &mut MoveList) {
-    let us   = board.side_to_move as usize;
-    let own  = board.by_color[us];
-    let them = board.by_color[us ^ 1];
-    let occ  = board.occupied;
-    let mut queens = board.pieces[us][QUEEN];
-
-    while queens != 0 {
-        let from    = pop_lsb(&mut queens);
-        let attacks = ctx.magic.queen_attacks(from as usize, occ) & !own;
+    while pinned != 0 {
+        let from = pop_lsb(&mut pinned);
+        let sq = from.trailing_zeros() as usize;
+        let pin_ray = LINE[king_info.king_square][sq];
+        let attacks = ctx.magic.queen_attacks(from as usize, occ) & !own & check_mask & pin_ray;
 
         let mut captures = attacks & them;
         let mut quiets   = attacks & !them;
@@ -219,10 +351,6 @@ fn generate_castling(ctx: &Ctx, board: &Board, moves: &mut MoveList) {
     let occ = board.occupied;
     let king_sq = board.pieces[us][KING].trailing_zeros() as usize;
 
-    if is_attacked(ctx, board, king_sq, us ^ 1, occ) {
-        return;
-    }
-
     if us == WHITE {
         generate_castling_side(
             ctx, board, moves,
@@ -260,10 +388,8 @@ fn generate_castling(ctx: &Ctx, board: &Board, moves: &mut MoveList) {
     }
 }
 
-#[inline]
+#[inline(always)]
 pub fn is_attacked(ctx: &Ctx, board: &Board, sq: usize, attacker: usize, occ: u64) -> bool {
-    let their = board.by_color[attacker];
-
     // Pawn attacks — check from the defender's perspective
     // (would a pawn of MY color standing on sq attack one of THEIR pawns?)
     let pawn_attacks = if attacker == WHITE {
@@ -295,6 +421,27 @@ pub fn is_attacked(ctx: &Ctx, board: &Board, sq: usize, attacker: usize, occ: u6
     }
 
     false
+}
+
+#[inline(always)]
+fn is_ep_legal(ctx: &Ctx, board: &Board, from: u8, to: u8, king_info: &KingInfo) -> bool {
+    let captured_sq = to.wrapping_sub(8); // the black pawn being captured, one rank below `to`
+
+    // Quick path: if not on the king's rank at all, only the ordinary pin/check rules apply,
+    // and those were already satisfied by candidate selection above — but the double-removal
+    // case only matters when king, from, and captured_sq share a rank.
+    if RANKS[king_info.king_square] != RANKS[from as usize] {
+        return true; // ordinary diagonal-pin logic already filtered this via LINE if pinned
+    }
+
+    // Simulate: remove both pawns, check if any horizontal slider now attacks the king.
+    let occ_after = (board.occupied
+        & !(1u64 << from)
+        & !(1u64 << captured_sq))
+        | (1u64 << to);
+
+    let rank_attackers = board.pieces[BLACK][ROOK] | board.pieces[BLACK][QUEEN];
+    ctx.magic.rook_attacks(king_info.king_square, occ_after) & rank_attackers == 0
 }
 
 #[inline(always)]

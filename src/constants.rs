@@ -22,14 +22,36 @@ pub const ALL:             u8 = 0b1111;
 pub const NONE:            u8 = 0b0000;
 
 pub const RANK_1: u64 = 0x0000_0000_0000_00FF;
+pub const RANK_2: u64 = 0x0000_0000_0000_FF00;
 pub const RANK_3: u64 = 0x0000_0000_00FF_0000;
+pub const RANK_4: u64 = 0x0000_0000_FF00_0000;
+pub const RANK_5: u64 = 0x0000_00FF_0000_0000;
 pub const RANK_6: u64 = 0x0000_FF00_0000_0000;
+pub const RANK_7: u64 = 0x00FF_0000_0000_0000;
 pub const RANK_8: u64 = 0xFF00_0000_0000_0000;
 pub const FILE_A: u64 = 0x0101_0101_0101_0101;
 pub const FILE_H: u64 = 0x8080_8080_8080_8080;
 
-pub const PAWN_ATTACKS_LEFT:  u64 = !FILE_A;
-pub const PAWN_ATTACKS_RIGHT: u64 = !FILE_H;
+pub const RANKS: [u64; 64] = {
+    let all_ranks: [u64; 8] = [RANK_1, RANK_2, RANK_3, RANK_4, RANK_5, RANK_6, RANK_7, RANK_8];
+    let mut ranks: [u64; 64] = [0; 64];
+    let mut i = 0;
+    while i < 8 {
+        ranks[i + 0] = all_ranks[0];
+        ranks[i + 8] = all_ranks[1];
+        ranks[i + 16] = all_ranks[2];
+        ranks[i + 24] = all_ranks[3];
+        ranks[i + 32] = all_ranks[4];
+        ranks[i + 40] = all_ranks[5];
+        ranks[i + 48] = all_ranks[6];
+        ranks[i + 56] = all_ranks[7];
+        i += 1;
+    }
+    ranks
+};
+
+pub const PAWN_ATTACKS_LEFT:  u64 = !FILE_H;
+pub const PAWN_ATTACKS_RIGHT: u64 = !FILE_A;
 
 pub type Flag = u8;
 pub const PROMOTION_MASK: Flag = 0b0000_0111;
