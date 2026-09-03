@@ -32,7 +32,7 @@ impl UciHandler {
         match cmd {
             UciCommand::Uci => {
                 self.send(UciResponse::Id {
-                    name: "My first UCI Engine in Rust 0.1".into(),
+                    name: "NullpointerEngine".into(),
                     author: "Timo Behrens".into(),
                 });
                 self.send(UciResponse::UciOk);
