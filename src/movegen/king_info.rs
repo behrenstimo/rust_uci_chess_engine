@@ -29,7 +29,7 @@ fn attackers_to(ctx: &Ctx, board: &Board, sq: usize, attacker: Color) -> u64 {
     let orthogonal_attackers: u64 = board.pieces[attacker][QUEEN] | board.pieces[attacker][ROOK];
     let occ = board.occupied;
 
-    board.pieces[attacker][PAWN] & PAWN_ATTACKS[attacker][sq] |
+    board.pieces[attacker][PAWN] & PAWN_ATTACKS[attacker ^ 1][sq] |
     board.pieces[attacker][KNIGHT] & KNIGHT_ATTACKS[sq] |
     diagonal_attackers & ctx.magic.bishop_attacks(sq, occ) |
     orthogonal_attackers & ctx.magic.rook_attacks(sq, occ) |

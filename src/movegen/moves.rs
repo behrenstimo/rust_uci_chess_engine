@@ -1,7 +1,7 @@
 use crate::constants::*;
 
 pub struct MoveList {
-    pub moves:[Move; 256],
+    pub moves: [Move; 256],
     pub len: usize,
 }
 

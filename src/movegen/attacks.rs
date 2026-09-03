@@ -203,52 +203,42 @@ pub const fn generate_line() -> [[u64; 64]; 64] {
     let mut a = 0;
 
     while a < 64 {
+        let af = (a % 8) as i32;
+        let ar = (a / 8) as i32;
+
         let mut b = 0;
 
         while b < 64 {
             if a != b {
-                let af = (a % 8) as i32;
-                let ar = (a / 8) as i32;
-
                 let bf = (b % 8) as i32;
                 let br = (b / 8) as i32;
 
                 let df = bf - af;
                 let dr = br - ar;
 
-                let mut step_file = 0;
-                let mut step_rank = 0;
-
-                // Same file
-                if df == 0 {
-                    step_rank = 1;
-                }
-                // Same rank
-                else if dr == 0 {
-                    step_file = 1;
-                }
-                // Same diagonal
-                else if abs_i32(df) == abs_i32(dr) {
-                    step_file = 1;
-
-                    if df.signum() == dr.signum() {
-                        step_rank = 1;
+                let (step_file, step_rank) = if df == 0 {
+                    // Same file
+                    (0, 1)
+                } else if dr == 0 {
+                    // Same rank
+                    (1, 0)
+                } else if abs_i32(df) == abs_i32(dr) {
+                    // Same diagonal
+                    if (df > 0) == (dr > 0) {
+                        (1, 1)
                     } else {
-                        step_rank = -1;
+                        (1, -1)
                     }
-                }
+                } else {
+                    // Not aligned
+                    (0, 0)
+                };
 
-                // Aligned
                 if step_file != 0 || step_rank != 0 {
-                    let mut line = 0u64;
-
-                    /*
-                     * Start from `a` and walk backwards until we reach
-                     * the edge of the board.
-                     */
                     let mut file = af;
                     let mut rank = ar;
 
+                    // Walk backwards to the edge.
                     while is_on_board(
                         file - step_file,
                         rank - step_rank,
@@ -257,9 +247,9 @@ pub const fn generate_line() -> [[u64; 64]; 64] {
                         rank -= step_rank;
                     }
 
-                    /*
-                     * Now walk across the entire line.
-                     */
+                    // Walk across the entire line.
+                    let mut line = 0u64;
+
                     while is_on_board(file, rank) {
                         let sq = (rank * 8 + file) as usize;
 

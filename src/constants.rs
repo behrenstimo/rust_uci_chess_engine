@@ -29,8 +29,6 @@ pub const RANK_5: u64 = 0x0000_00FF_0000_0000;
 pub const RANK_6: u64 = 0x0000_FF00_0000_0000;
 pub const RANK_7: u64 = 0x00FF_0000_0000_0000;
 pub const RANK_8: u64 = 0xFF00_0000_0000_0000;
-pub const FILE_A: u64 = 0x0101_0101_0101_0101;
-pub const FILE_H: u64 = 0x8080_8080_8080_8080;
 
 pub const RANKS: [u64; 64] = {
     let all_ranks: [u64; 8] = [RANK_1, RANK_2, RANK_3, RANK_4, RANK_5, RANK_6, RANK_7, RANK_8];
@@ -50,6 +48,9 @@ pub const RANKS: [u64; 64] = {
     ranks
 };
 
+pub const FILE_A: u64 = 0x0101_0101_0101_0101;
+pub const FILE_H: u64 = 0x8080_8080_8080_8080;
+
 pub const PAWN_ATTACKS_LEFT:  u64 = !FILE_H;
 pub const PAWN_ATTACKS_RIGHT: u64 = !FILE_A;
 
@@ -64,3 +65,6 @@ pub const CAPTURE:        Flag = 0b0001_0000;
 pub const DOUBLE_PUSH:    Flag = 0b0010_0000;
 pub const EN_PASSANT:     Flag = 0b0100_0000;
 pub const CASTLING:       Flag = 0b1000_0000;
+
+pub const INF: i32 = 30_000;
+pub const MATE: i32 = 29_000;

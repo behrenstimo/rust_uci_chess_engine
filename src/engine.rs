@@ -13,6 +13,7 @@ pub struct Engine {
 pub struct SearchResult {
     pub best_move: String,
     pub ponder_move: Option<String>,
+    pub score: i32,
 }
 
 impl Engine {
@@ -35,9 +36,7 @@ impl Engine {
     }
 
     pub fn go(&mut self, params: GoParams) -> SearchResult {
-        // delegate to search module
-        let best_move = crate::search::Search::find_best_move(&self.board, &params, &self.ctx);
-        SearchResult { best_move, ponder_move: None }
+        crate::search::Search::find_best_move(&mut self.board, &params, &self.ctx)
     }
 
     pub fn stop(&mut self) {

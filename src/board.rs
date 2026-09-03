@@ -330,7 +330,6 @@ impl Board {
         // ── Flip side, increment fullmove ─────────────────────────────────
         self.side_to_move = if us == 0 { BLACK } else { WHITE };
         if us == 1 {
-            // Black just moved → increment before White's next move
             self.fullmove_number += 1;
         }
     }

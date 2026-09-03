@@ -45,7 +45,6 @@ impl UciHandler {
                 self.send(UciResponse::BestMove {
                     mv: result.best_move,
                     ponder: result.ponder_move,
-                    //ponder: Some("a2a3".to_owned()),
                 });
             }
             UciCommand::Stop => self.engine.stop(),
