@@ -333,8 +333,6 @@ impl Board {
             // Black just moved → increment before White's next move
             self.fullmove_number += 1;
         }
-
-        println!("{self}");
     }
 
     pub fn make_move(&mut self, mv: Move) -> IrreversibleState {

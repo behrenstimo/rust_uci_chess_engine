@@ -108,8 +108,8 @@ fn generate_black_pawns(ctx: &Ctx, board: &Board, moves: &mut MoveList, king_inf
     let single = single_raw & !RANK_1 & check_mask;
     let double = ((single_raw & RANK_6) >> 8) & empty & check_mask;
 
-    let att_left = (pawns >> 9) & PAWN_ATTACKS_RIGHT;
-    let att_right = (pawns >> 7) & PAWN_ATTACKS_LEFT;
+    let att_left = (pawns >> 9) & PAWN_ATTACKS_LEFT;
+    let att_right = (pawns >> 7) & PAWN_ATTACKS_RIGHT;
     let cap_left = att_left  & them & check_mask;
     let cap_right = att_right & them & check_mask;
 
