@@ -1,5 +1,6 @@
 use chess_engine::{board::{castlingrights::CastlingRights}, constants::Color, engine::{Engine}, movegen::moves::{Move, MoveList}};
 pub use chess_engine::uci;
+use rand::Rng;
 
 const STARTPOS_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 const PROMOTION_FEN: &str = "8/P7/8/8/8/8/8/4K2k w - - 0 1";
@@ -45,6 +46,13 @@ fn promotion_capture() {
     test_sequence(PROMOTION_CAPTURE_FEN, &["a7b8r"]);
     test_sequence(PROMOTION_CAPTURE_FEN, &["a7b8b"]);
     test_sequence(PROMOTION_CAPTURE_FEN, &["a7b8n"]);
+}
+
+#[test]
+fn random_moves() {
+    for _i in 0..1000 {
+        random_move_sequence(STARTPOS_FEN, 100);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +119,47 @@ fn test_sequence(fen: &str, uci_moves: &[&str]) {
 
     // Only borrow the board here, after we're finished using engine
     // for move generation.
+    let board = engine.get_board();
+
+    for i in (0..moves.len()).rev() {
+        board.unmake_move(
+            moves[i],
+            irreversible_states[i],
+        );
+
+        assert_eq!(
+            snapshot(board),
+            snapshots[i],
+            "Board mismatch after unmaking move {} ({})",
+            i,
+            moves[i].to_uci(),
+        );
+    }
+}
+
+fn random_move_sequence(fen: &str, depth: usize) {
+    let mut engine = Engine::new();
+    engine.set_position(fen, &NO_MOVES);
+
+    let mut irreversible_states = Vec::with_capacity(depth);
+    let mut snapshots = Vec::with_capacity(depth);
+    let mut moves = Vec::with_capacity(depth);
+
+    for i in 0..depth {
+        let move_list = &mut MoveList {moves: [Move(0); 256], len: 0};
+        engine.get_legal_moves(move_list);
+        let board = engine.get_board();
+        snapshots.push(snapshot(board));
+
+        if move_list.len == 0 {
+            break;
+        }
+
+        let mv = move_list.moves[rand::rng().random_range(0..move_list.len)];
+        irreversible_states.push(board.make_move(mv));
+        moves.push(mv);
+    }
+
     let board = engine.get_board();
 
     for i in (0..moves.len()).rev() {
