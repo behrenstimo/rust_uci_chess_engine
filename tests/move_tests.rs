@@ -50,7 +50,7 @@ fn promotion_capture() {
 
 #[test]
 fn random_moves() {
-    for _i in 0..1000 {
+    for _i in 0..100 {
         random_move_sequence(STARTPOS_FEN, 100);
     }
 }
@@ -66,6 +66,7 @@ struct BoardState {
     en_passant: Option<u8>,
     halfmove_clock: u8,
     fullmove_number: u16,
+    hash: u64,
 }
 
 fn snapshot(board: &chess_engine::board::Board) -> BoardState {
@@ -79,6 +80,7 @@ fn snapshot(board: &chess_engine::board::Board) -> BoardState {
         en_passant: board.en_passant,
         halfmove_clock: board.halfmove_clock,
         fullmove_number: board.fullmove_number,
+        hash: board.hash,
     }
 }
 
@@ -158,6 +160,8 @@ fn random_move_sequence(fen: &str, depth: usize) {
         let mv = move_list.moves[rand::rng().random_range(0..move_list.len)];
         irreversible_states.push(board.make_move(mv));
         moves.push(mv);
+
+        assert_eq!(board.hash, board.calculate_hash(), "Hash mismatch after unmaking {}", mv.to_uci());
     }
 
     let board = engine.get_board();

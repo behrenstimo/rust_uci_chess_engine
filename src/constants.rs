@@ -1,3 +1,5 @@
+use crate::board::zobrist::{Zobrist, generate_zobrist};
+
 pub const EMPTY: u8 = 0xFF;
 
 pub type Color = usize;
@@ -68,3 +70,22 @@ pub const CASTLING:       Flag = 0b1000_0000;
 
 pub const INF: i32 = 30_000;
 pub const MATE: i32 = 29_000;
+pub const NO_SCORE: i32 = i32::MIN;
+pub const MAX_DEPTH: i32 = 4;
+pub const MAX_PLY: i32 = 256;
+pub const MAX_MOVES: usize = 256;
+
+pub const ZOBRIST: Zobrist = generate_zobrist();
+
+pub const PROMOTION_BONUS: i32 = 20_000;
+pub const CAPTURE_VALUE_MULTIPLIER: i32 = 16;
+pub const HISTORY_MAX: i32 = 16_384;
+
+pub const PIECE_VALUE: [i32; 6] = [
+    100,   // pawn
+    320,   // knight
+    330,   // bishop
+    500,   // rook
+    900,   // queen
+    20_000 // king
+];

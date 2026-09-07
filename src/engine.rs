@@ -1,12 +1,12 @@
 use crate::board::Board;
-use crate::context::Ctx;
 use crate::movegen::generate_legal_moves;
 use crate::movegen::moves::MoveList;
+use crate::search::Search;
 use crate::uci::GoParams;
 
 pub struct Engine {
     board: Board,
-    ctx: Ctx,
+    search: Search,
     // search_state, transposition table, options, etc. go here
 }
 
@@ -20,7 +20,7 @@ impl Engine {
     pub fn new() -> Self {
         Self {
             board: Board::startpos(),
-            ctx: Ctx::init(),
+            search: Search::init(),
         }
     }
 
@@ -32,11 +32,12 @@ impl Engine {
         self.board = Board::from_fen(fen);
         for mv in moves {
             self.board.make_move_uci(mv);
+            self.board.hash = self.board.calculate_hash();
         }
     }
 
     pub fn go(&mut self, params: GoParams) -> SearchResult {
-        crate::search::Search::find_best_move(&mut self.board, &params, &self.ctx)
+        self.search.find_best_move(&mut self.board, &params)
     }
 
     pub fn stop(&mut self) {
@@ -58,6 +59,6 @@ impl Engine {
     }
 
     pub fn get_legal_moves(&mut self, moves: &mut MoveList) {
-        generate_legal_moves(&self.ctx, &self.board, moves);
+        generate_legal_moves(&self.search.ctx, &self.board, moves);
     }
 }

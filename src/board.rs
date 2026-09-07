@@ -1,7 +1,8 @@
 pub mod castlingrights;
 pub mod history;
+pub mod zobrist;
 
-use std::{fmt, println};
+use std::{fmt};
 
 use crate::{board::{castlingrights::CastlingRights, history::IrreversibleState}, constants::*, movegen::moves::Move};
 
@@ -110,7 +111,7 @@ impl Board {
         let occupied = by_color[0] | by_color[1];
         let mailbox = Self::build_mailbox(&pieces);
 
-        Self {
+        let mut board = Self {
             pieces,
             occupied,
             by_color,
@@ -120,8 +121,11 @@ impl Board {
             en_passant: None,
             halfmove_clock: 0,
             fullmove_number: 1, // FEN standard: starts at 1
-            hash: 0,            // TODO: compute Zobrist hash
-        }
+            hash: 0,
+        };
+
+        board.hash = board.calculate_hash();
+        board
     }
 
     pub fn from_fen(fen: &str) -> Self {
@@ -194,7 +198,7 @@ impl Board {
 
         let mailbox = Self::build_mailbox(&pieces);
 
-        Self {
+        let mut board = Self {
             pieces,
             occupied,
             by_color,
@@ -204,8 +208,11 @@ impl Board {
             en_passant,
             halfmove_clock: halfmove.parse().unwrap_or(0),
             fullmove_number: fullmove.parse().unwrap_or(1),
-            hash: 0, // TODO: compute Zobrist hash
-        }
+            hash: 0,
+        };
+
+        board.hash = board.calculate_hash();
+        board
     }
 
     // Build the mailbox from the bitboards (used at construction time only)
@@ -354,6 +361,20 @@ impl Board {
         let from_bb = 1u64 << from;
         let to_bb   = 1u64 << to;
 
+        // Old castling rights
+        self.hash ^= ZOBRIST.castling[self.castling.bits() as usize];
+
+        // Old EP square/file
+        if let Some(ep_sq) = self.en_passant {
+            self.hash ^= ZOBRIST.ep_file[ep_sq as usize & 7];
+        }
+
+         // Remove moving piece from from
+        self.hash ^= ZOBRIST.piece[us as usize][piece][from];
+
+        // Add moving piece to to
+        self.hash ^= ZOBRIST.piece[us as usize][piece][to];
+
         // ── Halfmove clock ─────────────────────────────────────────────────
         if piece == PAWN || mv.is_capture() {
             self.halfmove_clock = 0;
@@ -372,6 +393,8 @@ impl Board {
             self.mailbox[to]        = EMPTY;
             // Revoke castling rights if a rook is captured on its home square
             self.castling.remove_rook(them, to);
+            let captured = mv.captured() as usize;
+            self.hash ^= ZOBRIST.piece[them as usize][captured][to];
         }
 
         // ── Move the piece on all structures ───────────────────────────────
@@ -396,26 +419,32 @@ impl Board {
                 self.by_color[them]     &= !cap_bb;
                 self.occupied           &= !cap_bb;
                 self.mailbox[cap_sq]     = EMPTY;
+                self.hash ^= ZOBRIST.piece[them as usize][PAWN][cap_sq];
             }
 
             f if f == CASTLING => {
                 // Move the rook; king was already moved above
-                let (rf, rt) = castling_rook_squares(us, to);
-                let rf_bb = 1u64 << rf;
-                let rt_bb = 1u64 << rt;
+                let (rook_from, rook_to) = castling_rook_squares(us, to);
+                let rf_bb = 1u64 << rook_from;
+                let rt_bb = 1u64 << rook_to;
                 self.pieces[us][ROOK] ^= rf_bb | rt_bb;
                 self.by_color[us]     ^= rf_bb | rt_bb;
                 self.occupied         ^= rf_bb | rt_bb;
-                self.mailbox[rf]       = EMPTY;
-                self.mailbox[rt]       = mailbox_encode(us, ROOK);
+                self.mailbox[rook_from]       = EMPTY;
+                self.mailbox[rook_to]       = mailbox_encode(us, ROOK);
+                self.hash ^= ZOBRIST.piece[us as usize][ROOK][rook_from];
+                self.hash ^= ZOBRIST.piece[us as usize][ROOK][rook_to];
+
             }
 
             f if f & 0b100 != 0 => {
                 // Promotion: replace pawn with promoted piece on target square
-                let promo = mv.promoted();
+                let promoted = mv.promoted();
                 self.pieces[us][PAWN]  &= !to_bb; // pawn already moved there, remove it
-                self.pieces[us][promo] |=  to_bb;
-                self.mailbox[to]        = mailbox_encode(us, promo);
+                self.pieces[us][promoted] |=  to_bb;
+                self.mailbox[to]        = mailbox_encode(us, promoted);
+                self.hash ^= ZOBRIST.piece[us as usize][PAWN][to];
+                self.hash ^= ZOBRIST.piece[us as usize][promoted][to];
             }
 
             _ => {}
@@ -428,11 +457,16 @@ impl Board {
             self.castling.remove_rook(us, from);
         }
 
+        self.hash ^= ZOBRIST.castling[self.castling.bits() as usize];
+        
+        if let Some(ep_sq) = self.en_passant {
+            self.hash ^= ZOBRIST.ep_file[ep_sq as usize & 7];
+        }
+
         // ── Flip side to move ──────────────────────────────────────────────
         self.side_to_move = if us == WHITE { BLACK } else { WHITE };
         if us == BLACK { self.fullmove_number += 1; }
-
-        // TODO: update Zobrist hash incrementally here
+        self.hash ^= ZOBRIST.side;
 
         saved
     }
@@ -511,6 +545,35 @@ impl Board {
             self.mailbox[rf]       = mailbox_encode(us, ROOK);
             self.mailbox[rt]       = EMPTY;
         }
+    }
+
+    pub fn calculate_hash(&self) -> u64 {
+        let mut hash = 0u64;
+
+        for color in 0..2 {
+            for piece in 0..6 {
+                let mut bb = self.pieces[color][piece];
+
+                while bb != 0 {
+                    let sq = bb.trailing_zeros() as usize;
+                    bb &= bb - 1;
+
+                    hash ^= ZOBRIST.piece[color][piece][sq];
+                }
+            }
+        }
+
+        if self.side_to_move == BLACK {
+            hash ^= ZOBRIST.side;
+        }
+
+        hash ^= ZOBRIST.castling[self.castling.bits()];
+
+        if let Some(ep_sq) = self.en_passant {
+            hash ^= ZOBRIST.ep_file[(ep_sq & 7) as usize];
+        }
+
+        hash
     }
 }
 

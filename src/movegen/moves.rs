@@ -1,11 +1,15 @@
 use crate::constants::*;
 
 pub struct MoveList {
-    pub moves: [Move; 256],
+    pub moves: [Move; MAX_MOVES],
     pub len: usize,
 }
 
 impl MoveList {
+    pub fn default() -> Self {
+        Self { moves: [Move(0); MAX_MOVES], len: 0 }
+    }
+
     #[inline(always)]
     pub fn push(&mut self, mv: Move) {
         self.moves[self.len] = mv;
@@ -13,7 +17,7 @@ impl MoveList {
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub struct Move(pub u32);
 
 impl Move {

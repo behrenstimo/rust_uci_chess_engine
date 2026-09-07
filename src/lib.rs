@@ -5,4 +5,4 @@ pub mod engine;
 pub mod movegen;
 pub mod search;
 pub mod uci;
-pub mod evaluate;
+pub mod evaluation;

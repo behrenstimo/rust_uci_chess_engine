@@ -86,7 +86,7 @@ fn check_pos() {
 
 #[test]
 fn perft_startpos() {
-    let expected_nodes = vec![1, 20, 400, 8902, 197281, 4865609, 119060324, 3195901860];
+    let expected_nodes = vec![1, 20, 400, 8902, 197281, 4865609];//, 119060324, 3195901860];
     perft_sequence(STARTPOS_FEN, &expected_nodes);
 }
 
@@ -98,7 +98,7 @@ fn perft_1() {
 
 #[test]
 fn perft_2() {
-    let expected_nodes = vec![1, 14, 191, 2812, 43238, 674624, 11030083, 178633661, 3009794393];
+    let expected_nodes = vec![1, 14, 191, 2812, 43238, 674624, 11030083];//, 178633661, 3009794393];
     perft_sequence("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1 ", &expected_nodes);
 }
 

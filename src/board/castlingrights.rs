@@ -33,4 +33,9 @@ impl CastlingRights {
     pub fn queenside(&self, color: usize) -> bool {
         self.0 & (1 << (color * 2 + 1)) != 0
     }
+
+    #[inline(always)]
+    pub fn bits(&self) -> usize {
+        self.0 as usize
+    }
 }
