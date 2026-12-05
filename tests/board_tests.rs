@@ -5,6 +5,7 @@ use chess_engine::{
     board::{castlingrights::CastlingRights, mailbox_color, mailbox_piece, Board},
     constants::*,
     context::Ctx,
+    evaluation::Evaluation,
     movegen::{
         generate_captures, generate_legal_moves, is_attacked,
         moves::{Move, MoveList},
@@ -72,6 +73,7 @@ fn assert_consistent(ctx: &Ctx, board: &Board) {
     }
 
     assert_eq!(board.hash, board.calculate_hash(), "incremental hash differs\n{board}");
+    assert_eq!(board.psqt, Evaluation::psqt(&board.pieces), "incremental evaluation differs\n{board}");
 
     // The side that just moved must not be in check.
     let them = board.side_to_move ^ 1;

@@ -1,4 +1,6 @@
-#[derive(Copy, Clone, Default)]
+use std::ops::{Add, AddAssign, Sub, SubAssign};
+
+#[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
 pub struct EvalScore {
     pub mg: i32,
     pub eg: i32,
@@ -9,4 +11,34 @@ impl EvalScore {
         mg: 0,
         eg: 0,
     };
+}
+
+impl Add for EvalScore {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, other: Self) -> Self {
+        Self { mg: self.mg + other.mg, eg: self.eg + other.eg }
+    }
+}
+
+impl Sub for EvalScore {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, other: Self) -> Self {
+        Self { mg: self.mg - other.mg, eg: self.eg - other.eg }
+    }
+}
+
+impl AddAssign for EvalScore {
+    #[inline(always)]
+    fn add_assign(&mut self, other: Self) {
+        *self = *self + other;
+    }
+}
+
+impl SubAssign for EvalScore {
+    #[inline(always)]
+    fn sub_assign(&mut self, other: Self) {
+        *self = *self - other;
+    }
 }

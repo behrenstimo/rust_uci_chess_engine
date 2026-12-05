@@ -4,7 +4,7 @@ pub mod zobrist;
 
 use std::{fmt};
 
-use crate::{board::{castlingrights::CastlingRights, history::IrreversibleState}, constants::*, movegen::{attacks::PAWN_ATTACKS, moves::Move}};
+use crate::{board::{castlingrights::CastlingRights, history::IrreversibleState}, constants::*, evaluation::{EvalScore, Evaluation, PSQT}, movegen::{attacks::PAWN_ATTACKS, moves::Move}};
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Board {
@@ -18,6 +18,8 @@ pub struct Board {
     pub halfmove_clock: u8,
     pub fullmove_number: u16,
     pub hash: u64,
+    /// Material + piece-square sum from White's view (see evaluation::PSQT), kept up to date like the hash.
+    pub psqt: EvalScore,
     /// Hashes of all earlier positions (game + search path), for repetition detection.
     pub history: Vec<u64>,
 }
@@ -106,6 +108,7 @@ impl Board {
             halfmove_clock: 0,
             fullmove_number: 1, // FEN standard: starts at 1
             hash: 0,
+            psqt: Evaluation::psqt(&pieces),
             history: Vec::with_capacity(512),
         };
 
@@ -204,6 +207,7 @@ impl Board {
             halfmove_clock: halfmove.parse().unwrap_or(0),
             fullmove_number: fullmove.parse().unwrap_or(1),
             hash: 0,
+            psqt: Evaluation::psqt(&pieces),
             history: Vec::with_capacity(512),
         };
 
@@ -298,6 +302,7 @@ impl Board {
             en_passant:     self.en_passant,
             halfmove_clock: self.halfmove_clock,
             hash:           self.hash,
+            psqt:           self.psqt,
         };
 
         let us   = self.side_to_move;
@@ -334,6 +339,7 @@ impl Board {
             self.by_color[them]    ^= to_bb;
             self.occupied          ^= to_bb;
             hash ^= ZOBRIST.piece[them][cap][to];
+            self.psqt -= PSQT[them][cap][to];
         }
 
         // ── Move the piece ─────────────────────────────────────────────────
@@ -343,6 +349,7 @@ impl Board {
         self.mailbox[from]      = EMPTY;
         self.mailbox[to]        = mailbox_encode(us, piece);
         hash ^= ZOBRIST.piece[us][piece][from] ^ ZOBRIST.piece[us][piece][to];
+        self.psqt += PSQT[us][piece][to] - PSQT[us][piece][from];
 
         // ── Special moves ──────────────────────────────────────────────────
         if flags & (DOUBLE_PUSH | EN_PASSANT | CASTLING | PROMOTION_MASK) != 0 {
@@ -358,6 +365,7 @@ impl Board {
                 self.occupied           ^= cap_bb;
                 self.mailbox[cap_sq]     = EMPTY;
                 hash ^= ZOBRIST.piece[them][PAWN][cap_sq];
+                self.psqt -= PSQT[them][PAWN][cap_sq];
             } else if flags == CASTLING {
                 // Move the rook; the king was already moved above
                 let (rook_from, rook_to) = castling_rook_squares(to);
@@ -368,6 +376,7 @@ impl Board {
                 self.mailbox[rook_from] = EMPTY;
                 self.mailbox[rook_to]   = mailbox_encode(us, ROOK);
                 hash ^= ZOBRIST.piece[us][ROOK][rook_from] ^ ZOBRIST.piece[us][ROOK][rook_to];
+                self.psqt += PSQT[us][ROOK][rook_to] - PSQT[us][ROOK][rook_from];
             } else if flags & PROMOTION_MASK != 0 {
                 // Replace the pawn that just arrived with the promoted piece
                 let promoted = mv.promoted();
@@ -375,6 +384,7 @@ impl Board {
                 self.pieces[us][promoted] ^= to_bb;
                 self.mailbox[to]           = mailbox_encode(us, promoted);
                 hash ^= ZOBRIST.piece[us][PAWN][to] ^ ZOBRIST.piece[us][promoted][to];
+                self.psqt += PSQT[us][promoted][to] - PSQT[us][PAWN][to];
             }
         }
 
@@ -403,6 +413,7 @@ impl Board {
             en_passant:     self.en_passant,
             halfmove_clock: self.halfmove_clock,
             hash:           self.hash,
+            psqt:           self.psqt,
         };
 
         self.hash ^= ZOBRIST.side;
@@ -430,6 +441,7 @@ impl Board {
         self.en_passant     = saved.en_passant;
         self.halfmove_clock = saved.halfmove_clock;
         self.hash           = saved.hash;
+        self.psqt           = saved.psqt;
 
         let us   = self.side_to_move ^ 1;
         let them = us ^ 1;

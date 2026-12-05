@@ -62,6 +62,17 @@ impl TranspositionTable {
         self.generation = self.generation.wrapping_add(GENERATION_STEP);
     }
 
+    /// Starts loading the bucket of `hash` into the cache, so a later probe does not wait for memory.
+    #[inline(always)]
+    pub fn prefetch(&self, hash: u64) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: prefetching is only a hint and never faults; the address is inside the table.
+        unsafe {
+            use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+            _mm_prefetch::<_MM_HINT_T0>(self.buckets.as_ptr().add(self.index(hash)) as *const i8);
+        }
+    }
+
     #[inline(always)]
     fn index(&self, hash: u64) -> usize {
         hash as usize & (self.buckets.len() - 1)

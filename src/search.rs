@@ -192,6 +192,7 @@ impl Search {
             }
             self.move_stack[0] = mv;
             let state = board.make_move(mv);
+            self.transposition_table.prefetch(board.hash);
             let score = self.search_child(board, depth - 1, 1, alpha, beta, first, 0);
             board.unmake_move(mv, state);
 
@@ -353,6 +354,7 @@ impl Search {
 
             self.move_stack[ply_index] = mv;
             let state = board.make_move(mv);
+            self.transposition_table.prefetch(board.hash);
 
             // Late move reductions: with good move ordering, late quiet moves are rarely best.
             let mut reduction = 0;
@@ -500,6 +502,7 @@ impl Search {
             }
 
             let state = board.make_move(mv);
+            self.transposition_table.prefetch(board.hash);
             let score = -self.quiescence(board, ply + 1, -beta, -alpha);
             board.unmake_move(mv, state);
 
