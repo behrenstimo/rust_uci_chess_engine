@@ -13,6 +13,11 @@ const CHECK_INTERVAL: u64 = 2048;
 /// Safety margin of delta pruning in the quiescence search.
 const DELTA_MARGIN: i32 = 200;
 
+/// Aspiration windows are used from this depth on (the scores of shallow searches are unstable).
+const ASPIRATION_DEPTH: i32 = 4;
+/// Initial half width of the aspiration window around the previous score.
+const ASPIRATION_WINDOW: i32 = 50;
+
 pub struct Search {
     pub ctx: Ctx,
     transposition_table: TranspositionTable,
@@ -74,7 +79,8 @@ impl Search {
         let mut result: Option<SearchResult> = None;
 
         for depth in 1..=max_depth {
-            let iteration = self.search_root(board, depth);
+            let previous_score = result.as_ref().map(|r| r.score);
+            let iteration = self.aspiration_search(board, depth, previous_score);
 
             if self.aborted {
                 // An unfinished iteration is only used if there is nothing better.
@@ -111,10 +117,40 @@ impl Search {
         result
     }
 
-    fn search_root(&mut self, board: &mut Board, depth: i32) -> SearchResult {
+    /// Searches the root in a narrow window around the previous score, which gives more
+    /// cutoffs than a full window. If the score falls outside, the window is widened.
+    fn aspiration_search(&mut self, board: &mut Board, depth: i32, previous_score: Option<i32>) -> SearchResult {
+        let mut delta = ASPIRATION_WINDOW;
+        let (mut alpha, mut beta) = match previous_score {
+            Some(score) if depth >= ASPIRATION_DEPTH && score.abs() < MATE - MAX_PLY => {
+                ((score - delta).max(-INF), (score + delta).min(INF))
+            }
+            _ => (-INF, INF),
+        };
+
+        loop {
+            let result = self.search_root(board, depth, alpha, beta);
+            if self.aborted {
+                return result;
+            }
+
+            if result.score <= alpha && alpha > -INF {
+                // Fail low: the score is at most result.score.
+                beta = (alpha + beta) / 2;
+                alpha = (result.score - delta).max(-INF);
+            } else if result.score >= beta && beta < INF {
+                // Fail high: the score is at least result.score.
+                beta = (result.score + delta).min(INF);
+            } else {
+                return result;
+            }
+            delta += delta / 2;
+        }
+    }
+
+    fn search_root(&mut self, board: &mut Board, depth: i32, mut alpha: i32, beta: i32) -> SearchResult {
         self.nodes += 1;
-        let mut alpha = -INF;
-        let beta = INF;
+        let alpha_original = alpha;
         let mut moves = MoveList::default();
         generate_legal_moves(&self.ctx, board, &mut moves);
 
@@ -129,30 +165,61 @@ impl Search {
 
         // Fallback in case the iteration is aborted before the first move is finished.
         let mut best_move = Move::NULL;
+        let mut best_score = -INF;
 
         while let Some(mv) = picker.next(&self.ctx, board, &self.heuristics) {
-            if best_move.is_null() {
+            let first = best_move.is_null();
+            if first {
                 best_move = mv;
             }
             self.move_stack[0] = mv;
             let state = board.make_move(mv);
-            let score = -self.search(board, depth - 1, 1, -beta, -alpha);
+            let score = self.search_child(board, depth - 1, 1, alpha, beta, first);
             board.unmake_move(mv, state);
 
             if self.aborted {
                 break;
             }
 
-            if score > alpha {
-                alpha = score;
-                best_move = mv;
+            if score > best_score {
+                best_score = score;
+                if score > alpha {
+                    alpha = score;
+                    best_move = mv;
+                }
+            }
+            if alpha >= beta {
+                break;
             }
         }
 
         if !self.aborted {
-            self.transposition_table.store(board.hash, depth, alpha, Bound::Exact, best_move, 0);
+            let bound = if best_score >= beta {
+                Bound::Lower
+            } else if best_score > alpha_original {
+                Bound::Exact
+            } else {
+                Bound::Upper
+            };
+            self.transposition_table.store(board.hash, depth, best_score, bound, best_move, 0);
         }
-        SearchResult { best_move: best_move.to_uci(), ponder_move: None, score: alpha, nodes: 0 }
+        SearchResult { best_move: best_move.to_uci(), ponder_move: None, score: best_score, nodes: 0 }
+    }
+
+    /// Principal variation search: the first move is searched with the full window. The
+    /// other moves only have to be proven worse than it (null window, cheap), and are
+    /// searched again with the full window if one turns out better.
+    #[inline(always)]
+    fn search_child(&mut self, board: &mut Board, depth: i32, ply: i32, alpha: i32, beta: i32, first: bool) -> i32 {
+        if first {
+            return -self.search(board, depth, ply, -beta, -alpha);
+        }
+        let score = -self.search(board, depth, ply, -alpha - 1, -alpha);
+        if score > alpha && score < beta && !self.aborted {
+            -self.search(board, depth, ply, -beta, -alpha)
+        } else {
+            score
+        }
     }
 
     fn search(&mut self, board: &mut Board, depth: i32, ply: i32, mut alpha: i32, beta: i32) -> i32 {
@@ -210,7 +277,7 @@ impl Search {
         while let Some(mv) = picker.next(&self.ctx, board, &self.heuristics) {
             self.move_stack[ply_index] = mv;
             let state = board.make_move(mv);
-            let score = -self.search(board, depth - 1, ply + 1, -beta, -alpha);
+            let score = self.search_child(board, depth - 1, ply + 1, alpha, beta, best_move.is_null());
             board.unmake_move(mv, state);
 
             if self.aborted {
