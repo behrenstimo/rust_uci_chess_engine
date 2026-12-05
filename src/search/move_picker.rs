@@ -22,216 +22,299 @@ impl SearchHeuristics {
         Self {
             killers: [[Move::NULL; 2]; MAX_PLY as usize],
             history: [[[0; 64]; 6]; 2],
-            countermoves: vec![Move::NULL; 1 << 16],
+            countermoves: vec![Move::NULL; 2 * 6 * 64],
             continuation: vec![0; 6 * 64 * 2 * 6 * 64],
             capture_history: [[[0; 64]; 6]; 6],
         }
     }
+
+    /// Killers only make sense within one search.
+    pub fn clear_killers(&mut self) {
+        self.killers = [[Move::NULL; 2]; MAX_PLY as usize];
+    }
+
+    /// Piece and destination of the previous move, as it stands on the board now.
+    #[inline(always)]
+    pub(crate) fn previous(board: &Board, previous_move: Move) -> Option<(usize, usize)> {
+        if previous_move.is_null() {
+            None
+        } else {
+            Some((mailbox_piece(board.mailbox[previous_move.to()]), previous_move.to()))
+        }
+    }
+
+    pub fn countermove(&self, board: &Board, previous_move: Move) -> Move {
+        Self::previous(board, previous_move).map_or(Move::NULL, |(piece, to)| {
+            self.countermoves[countermove_index(board.side_to_move, piece, to)]
+        })
+    }
+
+    /// A quiet move caused a beta cutoff: reward it, punish the quiet moves tried before it.
+    pub fn update_quiet(&mut self, board: &Board, ply: usize, depth: i32, best: Move, tried: &[Move], previous_move: Move) {
+        let side = board.side_to_move;
+        let bonus = history_bonus(depth);
+
+        let killers = &mut self.killers[ply];
+        if killers[0] != best {
+            killers[1] = killers[0];
+            killers[0] = best;
+        }
+
+        let previous = Self::previous(board, previous_move);
+        if let Some((piece, to)) = previous {
+            self.countermoves[countermove_index(side, piece, to)] = best;
+        }
+
+        for &mv in tried.iter().chain(std::iter::once(&best)) {
+            let delta = if mv == best { bonus } else { -bonus };
+            let piece = mailbox_piece(board.mailbox[mv.from()]);
+            apply_gravity(&mut self.history[side][piece][mv.to()], delta);
+
+            if let Some((prev_piece, prev_to)) = previous {
+                let entry = &mut self.continuation[continuation_index(prev_piece, prev_to, side, piece, mv.to())];
+                let mut value = *entry as i32;
+                apply_gravity(&mut value, delta);
+                *entry = value as i16;
+            }
+        }
+    }
+
+    /// A capture caused a beta cutoff: reward it, punish the captures tried before it.
+    pub fn update_capture(&mut self, board: &Board, depth: i32, best: Move, tried: &[Move]) {
+        let bonus = history_bonus(depth);
+        for &mv in tried.iter().chain(std::iter::once(&best)) {
+            let delta = if mv == best { bonus } else { -bonus };
+            let piece = mailbox_piece(board.mailbox[mv.from()]);
+            apply_gravity(&mut self.capture_history[piece][mv.captured()][mv.to()], delta);
+        }
+    }
+}
+
+#[inline(always)]
+fn history_bonus(depth: i32) -> i32 {
+    (32 * depth * depth).min(1_600)
+}
+
+/// Moves `entry` by `delta` while keeping it within +-HISTORY_MAX
+/// (large values change less, so the table adapts to new information).
+#[inline(always)]
+fn apply_gravity(entry: &mut i32, delta: i32) {
+    *entry += delta - *entry * delta.abs() / HISTORY_MAX;
+}
+
+#[inline(always)]
+fn countermove_index(side: usize, previous_piece: usize, previous_to: usize) -> usize {
+    (side * 6 + previous_piece) * 64 + previous_to
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Stage {
     TtMove,
+    ScoreCaptures,
     GoodCaptures,
     Killer1,
     Killer2,
     Countermove,
+    ScoreQuiets,
     Quiets,
     BadCaptures,
     Done,
 }
 
-#[derive(Copy, Clone)]
-struct ScoredMove {
-    mv: Move,
-    score: i32,
-}
-
-impl ScoredMove {
-    const EMPTY: Self = Self {
-        mv: Move::NULL,
-        score: NO_SCORE,
-    };
-}
-
-pub struct MovePicker {
+/// Returns the legal moves one by one, the most promising first. The moves are sorted
+/// in place and only scored when their stage is reached, so a cutoff by the TT move
+/// or a capture skips the work for the remaining moves.
+pub struct MovePicker<'a> {
+    moves: &'a mut MoveList,
+    scores: [i32; MAX_MOVES],
     tt_move: Move,
     killers: [Move; 2],
     countermove: Move,
+    previous: Option<(usize, usize)>,
     stage: Stage,
-    good_captures: [ScoredMove; MAX_MOVES],
-    good_capture_len: usize,
-    good_capture_idx: usize,
-    quiets: [ScoredMove; MAX_MOVES],
-    quiet_len: usize,
-    quiet_idx: usize,
-    bad_captures: [ScoredMove; MAX_MOVES],
-    bad_capture_len: usize,
-    bad_capture_idx: usize,
+    /// Captures and promotions are moved to `moves[..noisy_end]`, the quiet moves follow.
+    noisy_end: usize,
+    /// Next move to look at in the current stage.
+    current: usize,
+    /// Losing captures are collected in `moves[..bad_end]`, slots that were already returned.
+    bad_end: usize,
 }
 
-impl MovePicker {
-    #[allow(clippy::too_many_arguments)]
+impl<'a> MovePicker<'a> {
     pub fn new(
-        ctx: &Ctx,
         board: &Board,
-        moves: &MoveList,
+        moves: &'a mut MoveList,
         tt_move: Move,
         killers: [Move; 2],
         countermove: Move,
         previous_move: Move,
-        history: &[[[i32; 64]; 6]; 2],
-        continuation: &[i16],
-        capture_history: &[[[i32; 64]; 6]; 6],
     ) -> Self {
-        let mut picker = Self {
-            tt_move: legal_or_null(moves, tt_move),
-            killers,
-            countermove: legal_or_null(moves, countermove),
-            stage: Stage::TtMove,
-            good_captures: [ScoredMove::EMPTY; MAX_MOVES],
-            good_capture_len: 0,
-            good_capture_idx: 0,
-            quiets: [ScoredMove::EMPTY; MAX_MOVES],
-            quiet_len: 0,
-            quiet_idx: 0,
-            bad_captures: [ScoredMove::EMPTY; MAX_MOVES],
-            bad_capture_len: 0,
-            bad_capture_idx: 0,
-        };
-
-        for killer in &mut picker.killers {
-            if !move_exists(moves, *killer)
-                || killer.is_capture()
-                || killer.is_promotion()
-                || *killer == picker.tt_move
-            {
-                *killer = Move::NULL;
-            }
-        }
-        if picker.killers[0] == picker.killers[1] {
-            picker.killers[1] = Move::NULL;
-        }
-        if picker.countermove == picker.tt_move
-            || picker.countermove == picker.killers[0]
-            || picker.countermove == picker.killers[1]
-            || picker.countermove.is_capture()
-            || picker.countermove.is_promotion()
-        {
-            picker.countermove = Move::NULL;
-        }
-
-        let side = board.side_to_move;
-        let previous = if previous_move == Move::NULL {
-            None
+        let tt_move = if tt_move != Move::NULL && moves.moves[..moves.len].contains(&tt_move) {
+            tt_move
         } else {
-            Some((
-                mailbox_piece(board.mailbox[previous_move.to()]),
-                previous_move.to(),
-            ))
+            Move::NULL
         };
-
-        for mv in moves.moves[..moves.len].iter().copied() {
-            if mv == picker.tt_move {
-                continue;
-            }
-            let moving_piece = mailbox_piece(board.mailbox[mv.from()]);
-            if mv.is_capture() || mv.is_promotion() {
-                let see_score = see(ctx, board, mv);
-                let mut score = see_score;
-                if mv.is_capture() {
-                    score += capture_history[moving_piece][mv.captured()][mv.to()];
-                }
-                if mv.is_promotion() {
-                    score += PROMOTION_BONUS + PIECE_VALUE[mv.promoted()];
-                }
-                let (list, len) = if mv.is_promotion() || see_score >= 0 {
-                    (&mut picker.good_captures, &mut picker.good_capture_len)
-                } else {
-                    (&mut picker.bad_captures, &mut picker.bad_capture_len)
-                };
-                list[*len] = ScoredMove { mv, score };
-                *len += 1;
-            } else if mv != picker.killers[0] && mv != picker.killers[1] && mv != picker.countermove
-            {
-                let continuation_score = previous.map_or(0, |(piece, to)| {
-                    continuation[continuation_index(piece, to, side, moving_piece, mv.to())] as i32
-                });
-                picker.quiets[picker.quiet_len] = ScoredMove {
-                    mv,
-                    score: history[side][moving_piece][mv.to()] + continuation_score,
-                };
-                picker.quiet_len += 1;
-            }
+        Self {
+            moves,
+            scores: [0; MAX_MOVES],
+            tt_move,
+            killers,
+            countermove,
+            previous: SearchHeuristics::previous(board, previous_move),
+            stage: Stage::TtMove,
+            noisy_end: 0,
+            current: 0,
+            bad_end: 0,
         }
-        picker
     }
 
-    pub fn next(&mut self) -> Option<Move> {
+    pub fn next(&mut self, ctx: &Ctx, board: &Board, heuristics: &SearchHeuristics) -> Option<Move> {
         loop {
             match self.stage {
                 Stage::TtMove => {
-                    self.stage = Stage::GoodCaptures;
+                    self.stage = Stage::ScoreCaptures;
                     if self.tt_move != Move::NULL {
                         return Some(self.tt_move);
                     }
                 }
-                Stage::GoodCaptures => {
-                    if let Some(mv) = next_scored(
-                        &mut self.good_captures,
-                        &mut self.good_capture_idx,
-                        self.good_capture_len,
-                    ) {
-                        return Some(mv);
-                    } else {
-                        self.stage = Stage::Killer1;
+                Stage::ScoreCaptures => {
+                    let mut end = 0;
+                    for i in 0..self.moves.len {
+                        let mv = self.moves.moves[i];
+                        if mv.is_capture() || mv.is_promotion() {
+                            self.moves.moves.swap(end, i);
+                            self.scores[end] = capture_score(board, heuristics, mv);
+                            end += 1;
+                        }
                     }
+                    self.noisy_end = end;
+                    self.stage = Stage::GoodCaptures;
+                }
+                Stage::GoodCaptures => {
+                    if self.current == self.noisy_end {
+                        self.stage = Stage::Killer1;
+                        continue;
+                    }
+                    let mv = self.pick_best(self.noisy_end);
+                    if mv == self.tt_move {
+                        continue;
+                    }
+                    if !mv.is_promotion() && loses_material(ctx, board, mv) {
+                        self.moves.moves[self.bad_end] = mv;
+                        self.bad_end += 1;
+                        continue;
+                    }
+                    return Some(mv);
                 }
                 Stage::Killer1 => {
                     self.stage = Stage::Killer2;
-                    if self.killers[0] != Move::NULL {
-                        return Some(self.killers[0]);
+                    let killer = self.killers[0];
+                    if killer != self.tt_move && self.is_quiet_move(killer) {
+                        return Some(killer);
                     }
                 }
                 Stage::Killer2 => {
                     self.stage = Stage::Countermove;
-                    if self.killers[1] != Move::NULL {
-                        return Some(self.killers[1]);
+                    let killer = self.killers[1];
+                    if killer != self.tt_move && killer != self.killers[0] && self.is_quiet_move(killer) {
+                        return Some(killer);
                     }
                 }
                 Stage::Countermove => {
-                    self.stage = Stage::Quiets;
-                    if self.countermove != Move::NULL {
-                        return Some(self.countermove);
+                    self.stage = Stage::ScoreQuiets;
+                    let counter = self.countermove;
+                    if counter != self.tt_move
+                        && counter != self.killers[0]
+                        && counter != self.killers[1]
+                        && self.is_quiet_move(counter)
+                    {
+                        return Some(counter);
                     }
                 }
+                Stage::ScoreQuiets => {
+                    let side = board.side_to_move;
+                    for i in self.noisy_end..self.moves.len {
+                        let mv = self.moves.moves[i];
+                        let piece = mailbox_piece(board.mailbox[mv.from()]);
+                        let continuation = self.previous.map_or(0, |(prev_piece, prev_to)| {
+                            heuristics.continuation[continuation_index(prev_piece, prev_to, side, piece, mv.to())] as i32
+                        });
+                        self.scores[i] = heuristics.history[side][piece][mv.to()] + continuation;
+                    }
+                    self.current = self.noisy_end;
+                    self.stage = Stage::Quiets;
+                }
                 Stage::Quiets => {
-                    if let Some(mv) =
-                        next_scored(&mut self.quiets, &mut self.quiet_idx, self.quiet_len)
-                    {
-                        return Some(mv);
-                    } else {
+                    if self.current == self.moves.len {
+                        self.current = 0;
                         self.stage = Stage::BadCaptures;
+                        continue;
+                    }
+                    let mv = self.pick_best(self.moves.len);
+                    // TT move, killers and countermove were already returned.
+                    if mv != self.tt_move && mv != self.killers[0] && mv != self.killers[1] && mv != self.countermove {
+                        return Some(mv);
                     }
                 }
                 Stage::BadCaptures => {
-                    if let Some(mv) = next_scored(
-                        &mut self.bad_captures,
-                        &mut self.bad_capture_idx,
-                        self.bad_capture_len,
-                    ) {
-                        return Some(mv);
-                    } else {
+                    if self.current == self.bad_end {
                         self.stage = Stage::Done;
+                        continue;
                     }
+                    self.current += 1;
+                    return Some(self.moves.moves[self.current - 1]);
                 }
                 Stage::Done => return None,
             }
         }
     }
+
+    /// Selection sort step: moves the best scored move of `current..end` to `current` and returns it.
+    #[inline(always)]
+    fn pick_best(&mut self, end: usize) -> Move {
+        let mut best = self.current;
+        for i in self.current + 1..end {
+            if self.scores[i] > self.scores[best] {
+                best = i;
+            }
+        }
+        self.moves.moves.swap(self.current, best);
+        self.scores.swap(self.current, best);
+        self.current += 1;
+        self.moves.moves[self.current - 1]
+    }
+
+    /// Killers and countermoves come from other positions: only use them if they are legal quiet moves here.
+    #[inline(always)]
+    fn is_quiet_move(&self, mv: Move) -> bool {
+        mv != Move::NULL && self.moves.moves[self.noisy_end..self.moves.len].contains(&mv)
+    }
 }
 
-fn see(ctx: &Ctx, board: &Board, mv: Move) -> i32 {
+/// Most valuable victim first; the capture history only reorders captures of similar value.
+#[inline(always)]
+fn capture_score(board: &Board, heuristics: &SearchHeuristics, mv: Move) -> i32 {
+    let mut score = 0;
+    if mv.is_capture() {
+        let piece = mailbox_piece(board.mailbox[mv.from()]);
+        score += PIECE_VALUE[mv.captured()] + heuristics.capture_history[piece][mv.captured()][mv.to()] / 16;
+    }
+    if mv.is_promotion() {
+        score += PROMOTION_BONUS + PIECE_VALUE[mv.promoted()];
+    }
+    score
+}
+
+/// SEE < 0. Taking a piece worth at least as much as the attacker can never lose material,
+/// and a (legal) king capture can not be answered, so SEE is only needed otherwise.
+#[inline(always)]
+pub(crate) fn loses_material(ctx: &Ctx, board: &Board, mv: Move) -> bool {
+    let attacker = mailbox_piece(board.mailbox[mv.from()]);
+    attacker != KING && PIECE_VALUE[attacker] > PIECE_VALUE[mv.captured()] && see(ctx, board, mv) < 0
+}
+
+/// Static exchange evaluation: material balance of the capture sequence on `mv.to()`.
+pub(crate) fn see(ctx: &Ctx, board: &Board, mv: Move) -> i32 {
     if !mv.is_capture() {
         return 0;
     }
@@ -331,37 +414,6 @@ fn least_valuable_attacker(attackers: u64, pieces: &[u64; 6]) -> Option<(usize, 
 }
 
 #[inline(always)]
-fn next_scored(moves: &mut [ScoredMove; MAX_MOVES], index: &mut usize, len: usize) -> Option<Move> {
-    if *index >= len {
-        return None;
-    }
-    let mut best = *index;
-    for candidate in *index + 1..len {
-        if moves[candidate].score > moves[best].score {
-            best = candidate;
-        }
-    }
-    moves.swap(*index, best);
-    let mv = moves[*index].mv;
-    *index += 1;
-    Some(mv)
-}
-
-#[inline(always)]
-fn legal_or_null(moves: &MoveList, mv: Move) -> Move {
-    if move_exists(moves, mv) {
-        mv
-    } else {
-        Move::NULL
-    }
-}
-
-#[inline(always)]
-fn move_exists(moves: &MoveList, target: Move) -> bool {
-    target != Move::NULL && moves.moves[..moves.len].contains(&target)
-}
-
-#[inline(always)]
 pub(crate) fn continuation_index(
     previous_piece: usize,
     previous_to: usize,
@@ -370,4 +422,171 @@ pub(crate) fn continuation_index(
     to: usize,
 ) -> usize {
     ((((previous_piece * 64 + previous_to) * 2 + side) * 6 + piece) * 64) + to
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::movegen::generate_legal_moves;
+
+    fn legal(ctx: &Ctx, board: &Board) -> MoveList {
+        let mut moves = MoveList::default();
+        generate_legal_moves(ctx, board, &mut moves);
+        moves
+    }
+
+    fn find(moves: &MoveList, uci: &str) -> Move {
+        moves.moves[..moves.len].iter().copied().find(|m| m.to_uci() == uci).unwrap()
+    }
+
+    fn pick_all(ctx: &Ctx, board: &Board, moves: &MoveList, tt: Move, killers: [Move; 2], counter: Move, h: &SearchHeuristics) -> Vec<Move> {
+        let mut moves = MoveList { moves: moves.moves, len: moves.len };
+        let mut picker = MovePicker::new(board, &mut moves, tt, killers, counter, Move::NULL);
+        let mut picked = Vec::new();
+        while let Some(mv) = picker.next(ctx, board, h) {
+            picked.push(mv);
+        }
+        picked
+    }
+
+    #[test]
+    fn picker_returns_every_legal_move_once() {
+        let ctx = Ctx::init();
+        let h = SearchHeuristics::new();
+        for fen in [
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+            "8/8/1k6/2b5/2pP4/8/5K2/8 b - d3 0 1",
+        ] {
+            let board = Board::from_fen(fen);
+            let moves = legal(&ctx, &board);
+            let all = &moves.moves[..moves.len];
+            let quiet: Vec<Move> = all.iter().copied().filter(|m| !m.is_capture() && !m.is_promotion()).collect();
+            let capture = all.iter().copied().find(|m| m.is_capture()).unwrap_or(Move::NULL);
+            let illegal = Move::new(0, 63, QUIET, 0);
+
+            // Various (also invalid or duplicate) TT moves, killers and countermoves.
+            let cases = [
+                (Move::NULL, [Move::NULL; 2], Move::NULL),
+                (all[0], [quiet[0], quiet[1]], quiet[2]),
+                (quiet[0], [quiet[0], illegal], quiet[0]),
+                (illegal, [capture, quiet[1]], capture),
+                (capture, [quiet[3], quiet[3]], quiet[3]),
+            ];
+            for (tt, killers, counter) in cases {
+                let mut picked: Vec<u32> = pick_all(&ctx, &board, &moves, tt, killers, counter, &h).iter().map(|m| m.0).collect();
+                let mut expected: Vec<u32> = all.iter().map(|m| m.0).collect();
+                picked.sort_unstable();
+                expected.sort_unstable();
+                assert_eq!(picked, expected, "{fen}");
+            }
+        }
+    }
+
+    #[test]
+    fn picker_order() {
+        let ctx = Ctx::init();
+        let mut h = SearchHeuristics::new();
+        // Rxd5 wins the queen, Rxa5 loses the rook for a knight (b6xa5), the rest is quiet.
+        let board = Board::from_fen("4k3/8/1p6/n2q4/8/8/8/R2RK3 w - - 0 1");
+        let moves = legal(&ctx, &board);
+        let tt = find(&moves, "e1e2");
+        let killer = find(&moves, "a1a2");
+        let counter = find(&moves, "d1c1");
+        let good_quiet = find(&moves, "e1f1");
+        h.history[WHITE][KING][good_quiet.to()] = 1_000;
+
+        let picked = pick_all(&ctx, &board, &moves, tt, [killer, Move::NULL], counter, &h);
+        let uci: Vec<String> = picked.iter().map(|m| m.to_uci()).collect();
+        assert_eq!(uci[0], "e1e2"); // TT move
+        assert_eq!(uci[1], "d1d5"); // winning capture (queen)
+        assert_eq!(uci[2], "a1a2"); // killer
+        assert_eq!(uci[3], "d1c1"); // countermove
+        assert_eq!(uci[4], "e1f1"); // best history
+        assert_eq!(uci.last().unwrap(), "a1a5"); // losing capture (SEE < 0) last
+    }
+
+    #[test]
+    fn heuristic_updates() {
+        let ctx = Ctx::init();
+        let mut h = SearchHeuristics::new();
+        let mut board = Board::startpos();
+        let previous = find(&legal(&ctx, &board), "e2e4");
+        board.make_move(previous);
+
+        let moves = legal(&ctx, &board);
+        let best = find(&moves, "g8f6");
+        let tried = [find(&moves, "a7a6"), find(&moves, "h7h6")];
+
+        h.update_quiet(&board, 3, 4, best, &tried, previous);
+        assert_eq!(h.killers[3], [best, Move::NULL]);
+        assert_eq!(h.countermove(&board, previous), best);
+        assert!(h.history[BLACK][KNIGHT][best.to()] > 0);
+        assert!(h.history[BLACK][PAWN][tried[0].to()] < 0);
+        let cont = continuation_index(PAWN, previous.to(), BLACK, KNIGHT, best.to());
+        assert!(h.continuation[cont] > 0);
+
+        // Same killer again does not fill both slots; a new one shifts the old one.
+        h.update_quiet(&board, 3, 4, best, &[], previous);
+        assert_eq!(h.killers[3], [best, Move::NULL]);
+        h.update_quiet(&board, 3, 4, tried[0], &[], previous);
+        assert_eq!(h.killers[3], [tried[0], best]);
+
+        // History stays bounded.
+        for _ in 0..10_000 {
+            h.update_quiet(&board, 3, 20, best, &tried, previous);
+        }
+        assert!(h.history[BLACK][KNIGHT][best.to()] <= HISTORY_MAX);
+        assert!(h.history[BLACK][PAWN][tried[0].to()] >= -HISTORY_MAX);
+        assert!(h.continuation[cont] as i32 <= HISTORY_MAX);
+
+        h.clear_killers();
+        assert_eq!(h.killers[3], [Move::NULL; 2]);
+    }
+
+    #[test]
+    fn capture_history_update() {
+        let ctx = Ctx::init();
+        let mut h = SearchHeuristics::new();
+        let board = Board::from_fen("4k3/8/8/r2q4/8/8/8/R2RK3 w - - 0 1");
+        let moves = legal(&ctx, &board);
+        let best = find(&moves, "d1d5");
+        let tried = find(&moves, "a1a5");
+        h.update_capture(&board, 5, best, &[tried]);
+        assert!(h.capture_history[ROOK][QUEEN][best.to()] > 0);
+        assert!(h.capture_history[ROOK][ROOK][tried.to()] < 0);
+    }
+
+    fn see_of(ctx: &Ctx, fen: &str, uci: &str) -> i32 {
+        let board = Board::from_fen(fen);
+        let mut moves = MoveList::default();
+        generate_legal_moves(ctx, &board, &mut moves);
+        let mv: Move = moves.moves[..moves.len].iter().copied().find(|m| m.to_uci() == uci)
+            .unwrap_or_else(|| panic!("{uci} not legal in {fen}"));
+        see(ctx, &board, mv)
+    }
+
+    #[test]
+    fn static_exchange_evaluation() {
+        let ctx = Ctx::init();
+        // Undefended piece.
+        assert_eq!(see_of(&ctx, "4k3/8/8/3r4/8/8/8/3RK3 w - - 0 1", "d1d5"), 500);
+        // Pawn takes knight, pawn recaptures: +320 -100.
+        assert_eq!(see_of(&ctx, "4k3/8/4p3/3n4/4P3/8/8/4K3 w - - 0 1", "e4d5"), 220);
+        // Queen takes pawn defended by a pawn: +100 -900.
+        assert_eq!(see_of(&ctx, "4k3/8/2p5/3p4/8/8/8/3QK3 w - - 0 1", "d1d5"), -800);
+        // Rook takes defended rook: +500 -500.
+        assert_eq!(see_of(&ctx, "3rk3/8/8/3r4/8/8/8/3RK3 w - - 0 1", "d1d5"), 0);
+        // X-ray: second rook behind the first one wins the exchange back.
+        assert_eq!(see_of(&ctx, "3rk3/8/8/3p4/8/8/3R4/3RK3 w - - 0 1", "d2d5"), 100);
+        // Knight takes pawn defended by the queen: the queen recaptures safely.
+        assert_eq!(see_of(&ctx, "4k3/3q4/8/3p4/8/4N3/8/4K3 w - - 0 1", "e3d5"), 100 - 320);
+        // En passant.
+        assert_eq!(see_of(&ctx, "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", "e5d6"), 100);
+        // Capture-promotion: wins rook + (queen - pawn).
+        assert_eq!(see_of(&ctx, "1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1", "a7b8q"), 500 + 900 - 100);
+        // Quiet move.
+        assert_eq!(see_of(&ctx, "4k3/8/8/8/8/8/8/3RK3 w - - 0 1", "d1d5"), 0);
+    }
 }

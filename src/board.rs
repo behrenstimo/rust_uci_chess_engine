@@ -4,8 +4,9 @@ pub mod zobrist;
 
 use std::{fmt};
 
-use crate::{board::{castlingrights::CastlingRights, history::IrreversibleState}, constants::*, movegen::moves::Move};
+use crate::{board::{castlingrights::CastlingRights, history::IrreversibleState}, constants::*, movegen::{attacks::PAWN_ATTACKS, moves::Move}};
 
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Board {
     pub pieces: [[u64; 6]; 2],
     pub occupied: u64,
@@ -17,6 +18,8 @@ pub struct Board {
     pub halfmove_clock: u8,
     pub fullmove_number: u16,
     pub hash: u64,
+    /// Hashes of all earlier positions (game + search path), for repetition detection.
+    pub history: Vec<u64>,
 }
 
 #[inline(always)]
@@ -29,25 +32,6 @@ pub fn mailbox_color(val: u8) -> usize { (val >> 3) as usize }
 
 #[inline(always)]
 pub fn mailbox_piece(val: u8) -> PieceType { (val & 0x7) as PieceType }
-
-// ── Castling ──────────────────────────────────────────────────────────────────
-
-const CASTLING_ROOK_FROM: [[u64; 2]; 2] = [
-    [1u64 << H1, 1u64 << A1], // White [kingside, queenside]
-    [1u64 << H8, 1u64 << A8], // Black [kingside, queenside]
-];
-const CASTLING_ROOK_TO: [[u64; 2]; 2] = [
-    [1u64 << F1, 1u64 << D1], // White [kingside, queenside]
-    [1u64 << F8, 1u64 << D8], // Black [kingside, queenside]
-];
-const CASTLING_ROOK_FROM_SQ: [[usize; 2]; 2] = [
-    [H1 as usize, A1 as usize],
-    [H8 as usize, A8 as usize],
-];
-const CASTLING_ROOK_TO_SQ: [[usize; 2]; 2] = [
-    [F1 as usize, D1 as usize],
-    [F8 as usize, D8 as usize],
-];
 
 // ── Square constants ──────────────────────────────────────────────────────────
 
@@ -122,6 +106,7 @@ impl Board {
             halfmove_clock: 0,
             fullmove_number: 1, // FEN standard: starts at 1
             hash: 0,
+            history: Vec::with_capacity(512),
         };
 
         board.hash = board.calculate_hash();
@@ -187,13 +172,23 @@ impl Board {
             }
         }
 
+        // Drop castling rights whose king or rook is not on its home square,
+        // otherwise movegen would castle with a non-existent rook.
+        let has = |color: usize, piece: PieceType, sq: Square| pieces[color][piece] & bb(sq) != 0;
+        if !(has(WHITE, KING, E1) && has(WHITE, ROOK, H1)) { rights &= !WHITE_KINGSIDE; }
+        if !(has(WHITE, KING, E1) && has(WHITE, ROOK, A1)) { rights &= !WHITE_QUEENSIDE; }
+        if !(has(BLACK, KING, E8) && has(BLACK, ROOK, H8)) { rights &= !BLACK_KINGSIDE; }
+        if !(has(BLACK, KING, E8) && has(BLACK, ROOK, A8)) { rights &= !BLACK_QUEENSIDE; }
+
         let en_passant = if ep == "-" {
             None
         } else {
             let b = ep.as_bytes();
             let file = (b[0] - b'a') as usize;
             let rank = (b[1] - b'1') as usize;
-            Some((rank * 8 + file) as u8)
+            let ep_sq = (rank * 8 + file) as u8;
+            // Same convention as make_move: only keep the square if a pawn can capture there.
+            Self::ep_if_capturable(&pieces, side_to_move ^ 1, ep_sq)
         };
 
         let mailbox = Self::build_mailbox(&pieces);
@@ -209,6 +204,7 @@ impl Board {
             halfmove_clock: halfmove.parse().unwrap_or(0),
             fullmove_number: fullmove.parse().unwrap_or(1),
             hash: 0,
+            history: Vec::with_capacity(512),
         };
 
         board.hash = board.calculate_hash();
@@ -231,118 +227,72 @@ impl Board {
         mb
     }
 
+    /// Returns `Some(ep_sq)` if a pawn of `mover`'s opponent could capture en passant
+    /// on `ep_sq`, otherwise `None`. Keeping the square only when it matters makes
+    /// otherwise identical positions hash equally (TT hits, repetition detection).
+    #[inline(always)]
+    fn ep_if_capturable(pieces: &[[u64; 6]; 2], mover: Color, ep_sq: u8) -> Option<u8> {
+        if PAWN_ATTACKS[mover][ep_sq as usize] & pieces[mover ^ 1][PAWN] != 0 {
+            Some(ep_sq)
+        } else {
+            None
+        }
+    }
+
+    /// Converts a move in UCI notation (e.g. "e2e4", "e7e8q") into a `Move` for this position.
+    /// The move is assumed to be legal.
+    pub fn parse_uci_move(&self, uci: &str) -> Move {
+        let bytes = uci.as_bytes();
+        debug_assert!(bytes.len() >= 4, "invalid uci move '{uci}'");
+
+        let from = (bytes[1] - b'1') * 8 + (bytes[0] - b'a');
+        let to   = (bytes[3] - b'1') * 8 + (bytes[2] - b'a');
+
+        let moving = self.mailbox[from as usize];
+        debug_assert!(moving != EMPTY, "no piece on source square of '{uci}'");
+        let piece    = mailbox_piece(moving);
+        let target   = self.mailbox[to as usize];
+        let distance = (to as i32 - from as i32).abs();
+
+        let promotion = match bytes.get(4) {
+            Some(b'q') => Some(PROMOTE_QUEEN),
+            Some(b'r') => Some(PROMOTE_ROOK),
+            Some(b'b') => Some(PROMOTE_BISHOP),
+            Some(b'n') => Some(PROMOTE_KNIGHT),
+            _ => None,
+        };
+
+        if let Some(promo) = promotion {
+            return if target != EMPTY {
+                Move::new(from, to, CAPTURE | promo, target)
+            } else {
+                Move::new(from, to, promo, 0)
+            };
+        }
+        if target != EMPTY {
+            return Move::new(from, to, CAPTURE, target);
+        }
+        if piece == PAWN && self.en_passant == Some(to) && distance != 8 && distance != 16 {
+            return Move::new(from, to, CAPTURE | EN_PASSANT, PAWN as u8);
+        }
+        if piece == PAWN && distance == 16 {
+            return Move::new(from, to, QUIET | DOUBLE_PUSH, 0);
+        }
+        if piece == KING && distance == 2 {
+            return Move::new(from, to, CASTLING, 0);
+        }
+        Move::new(from, to, QUIET, 0)
+    }
+
     pub fn make_move_uci(&mut self, mv: &str) {
-        debug_assert!(mv.len() >= 4);
-        let bytes = mv.as_bytes();
-
-        let from = ((bytes[1] - b'1') * 8 + (bytes[0] - b'a')) as usize;
-        let to   = ((bytes[3] - b'1') * 8 + (bytes[2] - b'a')) as usize;
-        let promotion: Option<PieceType> = if bytes.len() >= 5 {
-            Some(match bytes[4] {
-                b'q' => QUEEN, b'r' => ROOK,
-                b'b' => BISHOP, b'n' => KNIGHT,
-                _ => QUEEN,
-            })
-        } else {
-            None
-        };
-
-        let us   = self.side_to_move;
-        let them = us ^ 1;
-
-        let from_bb = 1u64 << from;
-        let to_bb   = 1u64 << to;
-
-        // O(1) piece lookup via mailbox
-        let mb_val = self.mailbox[from];
-        debug_assert!(mb_val != EMPTY, "no piece on source square");
-        let piece = mailbox_piece(mb_val) as usize;
-
-        let is_capture    = self.by_color[them] & to_bb != 0;
-        let is_en_passant = piece == PAWN
-            && !is_capture
-            && self.en_passant.map_or(false, |ep| to == ep as usize);
-
-        // ── Remove captured piece ─────────────────────────────────────────
-        if is_capture {
-            let cap = mailbox_piece(self.mailbox[to]) as usize;
-            self.pieces[them][cap] &= !to_bb;
-            self.by_color[them]    &= !to_bb;
-            self.mailbox[to]        = EMPTY;
-            self.castling.remove_rook(them, to); // rook captured on start sq?
-        }
-
-        // ── En passant: remove the captured pawn ─────────────────────────
-        if is_en_passant {
-            let cap_sq = if us == 0 { to - 8 } else { to + 8 };
-            let cap_bb = 1u64 << cap_sq;
-            self.pieces[them][PAWN] &= !cap_bb;
-            self.by_color[them]     &= !cap_bb;
-            self.occupied           &= !cap_bb;
-            self.mailbox[cap_sq]     = EMPTY;
-        }
-
-        // ── Move the piece ────────────────────────────────────────────────
-        let landed_piece = promotion.unwrap_or(piece);
-
-        self.pieces[us][piece]        &= !from_bb;
-        self.pieces[us][landed_piece] |=  to_bb;
-        self.by_color[us]             ^=  from_bb | to_bb;
-        self.occupied                  = (self.occupied & !(from_bb | to_bb))
-                                         | to_bb
-                                         | (self.occupied & from_bb ^ from_bb); // clears from
-        // simpler occupied update:
-        self.occupied &= !from_bb;
-        self.occupied |=  to_bb;
-
-        self.mailbox[from] = EMPTY;
-        self.mailbox[to]   = mailbox_encode(us, landed_piece);
-
-        // ── Castling: move the rook ───────────────────────────────────────
-        if piece == KING {
-            let diff = to as i32 - from as i32;
-            let side = if diff == 2 { 0 } else if diff == -2 { 1 } else { usize::MAX };
-            if side < 2 {
-                let rf    = CASTLING_ROOK_FROM[us][side];
-                let rt    = CASTLING_ROOK_TO[us][side];
-                let rf_sq = CASTLING_ROOK_FROM_SQ[us][side];
-                let rt_sq = CASTLING_ROOK_TO_SQ[us][side];
-                self.pieces[us][ROOK] = (self.pieces[us][ROOK] & !rf) | rt;
-                self.by_color[us]     = (self.by_color[us]     & !rf) | rt;
-                self.occupied         = (self.occupied          & !rf) | rt;
-                self.mailbox[rf_sq]   = EMPTY;
-                self.mailbox[rt_sq]   = mailbox_encode(us, ROOK);
-            }
-            self.castling.remove(us);
-        }
-
-        if piece == ROOK {
-            self.castling.remove_rook(us, from);
-        }
-
-        // ── En passant square for next move ──────────────────────────────
-        self.en_passant = if piece == PAWN && (to as i32 - from as i32).abs() == 16 {
-            Some(((from + to) / 2) as u8)
-        } else {
-            None
-        };
-
-        // ── Halfmove clock ────────────────────────────────────────────────
-        if piece == PAWN || is_capture || is_en_passant {
-            self.halfmove_clock = 0;
-        } else {
-            self.halfmove_clock += 1;
-        }
-
-        // ── Flip side, increment fullmove ─────────────────────────────────
-        self.side_to_move = if us == 0 { BLACK } else { WHITE };
-        if us == 1 {
-            self.fullmove_number += 1;
-        }
+        let mv = self.parse_uci_move(mv);
+        self.make_move(mv);
     }
 
     pub fn make_move(&mut self, mv: Move) -> IrreversibleState {
         // ── Save irreversible state ────────────────────────────────────────
+        self.history.push(self.hash);
+
         let saved = IrreversibleState {
             castling:       self.castling,
             en_passant:     self.en_passant,
@@ -351,200 +301,206 @@ impl Board {
         };
 
         let us   = self.side_to_move;
-        let them = 1 - us;
+        let them = us ^ 1;
 
         let from  = mv.from();
         let to    = mv.to();
-        let piece = mailbox_piece(self.mailbox[from]) as usize;
+        let piece = mailbox_piece(self.mailbox[from]);
         let flags = mv.flags();
 
         let from_bb = 1u64 << from;
         let to_bb   = 1u64 << to;
 
-        // Old castling rights
-        self.hash ^= ZOBRIST.castling[self.castling.bits() as usize];
+        let mut hash = self.hash ^ ZOBRIST.side;
 
-        // Old EP square/file
+        // Old castling rights / en passant file
+        hash ^= ZOBRIST.castling[self.castling.bits()];
         if let Some(ep_sq) = self.en_passant {
-            self.hash ^= ZOBRIST.ep_file[ep_sq as usize & 7];
+            hash ^= ZOBRIST.ep_file[ep_sq as usize & 7];
+            self.en_passant = None;
         }
-
-         // Remove moving piece from from
-        self.hash ^= ZOBRIST.piece[us as usize][piece][from];
-
-        // Add moving piece to to
-        self.hash ^= ZOBRIST.piece[us as usize][piece][to];
 
         // ── Halfmove clock ─────────────────────────────────────────────────
         if piece == PAWN || mv.is_capture() {
             self.halfmove_clock = 0;
         } else {
-            self.halfmove_clock += 1;
+            self.halfmove_clock = self.halfmove_clock.saturating_add(1);
         }
 
-        // ── En passant: clear old square ───────────────────────────────────
-        self.en_passant = None;
-
-        // ── Handle capture ─────────────────────────────────────────────────
-        if mv.is_capture() && !mv.is_en_passant() {
+        // ── Normal capture (en passant is handled below) ───────────────────
+        if flags & CAPTURE != 0 && flags != CAPTURE | EN_PASSANT {
             let cap = mv.captured();
-            self.pieces[them][cap] &= !to_bb;
-            self.by_color[them]    &= !to_bb;
-            self.mailbox[to]        = EMPTY;
-            // Revoke castling rights if a rook is captured on its home square
-            self.castling.remove_rook(them, to);
-            let captured = mv.captured() as usize;
-            self.hash ^= ZOBRIST.piece[them as usize][captured][to];
+            self.pieces[them][cap] ^= to_bb;
+            self.by_color[them]    ^= to_bb;
+            self.occupied          ^= to_bb;
+            hash ^= ZOBRIST.piece[them][cap][to];
         }
 
-        // ── Move the piece on all structures ───────────────────────────────
+        // ── Move the piece ─────────────────────────────────────────────────
         self.pieces[us][piece] ^= from_bb | to_bb;
         self.by_color[us]      ^= from_bb | to_bb;
-        self.occupied          ^= from_bb;  // clear from
-        self.occupied          |= to_bb;    // set to (may already be set after capture clear)
+        self.occupied          ^= from_bb | to_bb;
         self.mailbox[from]      = EMPTY;
         self.mailbox[to]        = mailbox_encode(us, piece);
+        hash ^= ZOBRIST.piece[us][piece][from] ^ ZOBRIST.piece[us][piece][to];
 
         // ── Special moves ──────────────────────────────────────────────────
-        match flags {
-            f if f == QUIET | DOUBLE_PUSH => {
-                self.en_passant = Some(((from + to) / 2) as u8);
-            }
-
-            f if f == EN_PASSANT | CAPTURE => {
+        if flags & (DOUBLE_PUSH | EN_PASSANT | CASTLING | PROMOTION_MASK) != 0 {
+            if flags == QUIET | DOUBLE_PUSH {
+                let ep_sq = ((from + to) / 2) as u8;
+                self.en_passant = Self::ep_if_capturable(&self.pieces, us, ep_sq);
+            } else if flags == CAPTURE | EN_PASSANT {
                 // Remove the captured pawn (one rank behind the target)
                 let cap_sq = if us == WHITE { to - 8 } else { to + 8 };
                 let cap_bb = 1u64 << cap_sq;
-                self.pieces[them][PAWN] &= !cap_bb;
-                self.by_color[them]     &= !cap_bb;
-                self.occupied           &= !cap_bb;
+                self.pieces[them][PAWN] ^= cap_bb;
+                self.by_color[them]     ^= cap_bb;
+                self.occupied           ^= cap_bb;
                 self.mailbox[cap_sq]     = EMPTY;
-                self.hash ^= ZOBRIST.piece[them as usize][PAWN][cap_sq];
-            }
-
-            f if f == CASTLING => {
-                // Move the rook; king was already moved above
-                let (rook_from, rook_to) = castling_rook_squares(us, to);
-                let rf_bb = 1u64 << rook_from;
-                let rt_bb = 1u64 << rook_to;
-                self.pieces[us][ROOK] ^= rf_bb | rt_bb;
-                self.by_color[us]     ^= rf_bb | rt_bb;
-                self.occupied         ^= rf_bb | rt_bb;
-                self.mailbox[rook_from]       = EMPTY;
-                self.mailbox[rook_to]       = mailbox_encode(us, ROOK);
-                self.hash ^= ZOBRIST.piece[us as usize][ROOK][rook_from];
-                self.hash ^= ZOBRIST.piece[us as usize][ROOK][rook_to];
-
-            }
-
-            f if f & 0b100 != 0 => {
-                // Promotion: replace pawn with promoted piece on target square
+                hash ^= ZOBRIST.piece[them][PAWN][cap_sq];
+            } else if flags == CASTLING {
+                // Move the rook; the king was already moved above
+                let (rook_from, rook_to) = castling_rook_squares(to);
+                let rook_bb = (1u64 << rook_from) | (1u64 << rook_to);
+                self.pieces[us][ROOK] ^= rook_bb;
+                self.by_color[us]     ^= rook_bb;
+                self.occupied         ^= rook_bb;
+                self.mailbox[rook_from] = EMPTY;
+                self.mailbox[rook_to]   = mailbox_encode(us, ROOK);
+                hash ^= ZOBRIST.piece[us][ROOK][rook_from] ^ ZOBRIST.piece[us][ROOK][rook_to];
+            } else if flags & PROMOTION_MASK != 0 {
+                // Replace the pawn that just arrived with the promoted piece
                 let promoted = mv.promoted();
-                self.pieces[us][PAWN]  &= !to_bb; // pawn already moved there, remove it
-                self.pieces[us][promoted] |=  to_bb;
-                self.mailbox[to]        = mailbox_encode(us, promoted);
-                self.hash ^= ZOBRIST.piece[us as usize][PAWN][to];
-                self.hash ^= ZOBRIST.piece[us as usize][promoted][to];
+                self.pieces[us][PAWN]     ^= to_bb;
+                self.pieces[us][promoted] ^= to_bb;
+                self.mailbox[to]           = mailbox_encode(us, promoted);
+                hash ^= ZOBRIST.piece[us][PAWN][to] ^ ZOBRIST.piece[us][promoted][to];
             }
-
-            _ => {}
         }
 
-        // ── Castling rights: revoke on king/rook moves ─────────────────────
-        if piece == KING {
-            self.castling.remove(us);
-        } else if piece == ROOK {
-            self.castling.remove_rook(us, from);
-        }
+        // ── Castling rights: king/rook moved or rook captured ──────────────
+        self.castling.update(from, to);
+        hash ^= ZOBRIST.castling[self.castling.bits()];
 
-        self.hash ^= ZOBRIST.castling[self.castling.bits() as usize];
-        
         if let Some(ep_sq) = self.en_passant {
-            self.hash ^= ZOBRIST.ep_file[ep_sq as usize & 7];
+            hash ^= ZOBRIST.ep_file[ep_sq as usize & 7];
         }
 
         // ── Flip side to move ──────────────────────────────────────────────
-        self.side_to_move = if us == WHITE { BLACK } else { WHITE };
-        if us == BLACK { self.fullmove_number += 1; }
-        self.hash ^= ZOBRIST.side;
+        self.side_to_move = them;
+        self.fullmove_number += us as u16; // +1 after Black's move
+        self.hash = hash;
 
         saved
     }
 
     pub fn unmake_move(&mut self, mv: Move, saved: IrreversibleState) {
-        // ── Restore irreversible fields ────────────────────────────────────────
+        self.history.pop();
+
+        // ── Restore irreversible fields ────────────────────────────────────
         self.castling       = saved.castling;
         self.en_passant     = saved.en_passant;
         self.halfmove_clock = saved.halfmove_clock;
         self.hash           = saved.hash;
 
-        // Flip side back
-        self.side_to_move = if self.side_to_move == WHITE {
-            BLACK
-        } else {
-            WHITE
-        };
-        if self.side_to_move == BLACK { self.fullmove_number -= 1; }
-
-        let us   = self.side_to_move as usize;
+        let us   = self.side_to_move ^ 1;
         let them = us ^ 1;
+        self.side_to_move = us;
+        self.fullmove_number -= us as u16;
 
         let from    = mv.from();
         let to      = mv.to();
         let from_bb = 1u64 << from;
         let to_bb   = 1u64 << to;
+        let flags   = mv.flags();
 
-        // The piece on `to` is always the moving piece (A), EXCEPT after
-        // promotion where it's the promoted piece — in both cases we need
-        // the original piece for `from`, which is always PAWN for promotions.
-        let piece = if mv.is_promotion() {
-            // Remove promoted piece, we'll restore a pawn to `from`
-            let promo = mv.promoted();
-            self.pieces[us][promo] &= !to_bb;
+        // After a promotion the piece on `to` is the promoted piece; swap it back to a pawn.
+        let piece = if flags & PROMOTION_MASK != 0 {
+            self.pieces[us][mv.promoted()] ^= to_bb;
+            self.pieces[us][PAWN]          ^= to_bb;
             PAWN
         } else {
-            mailbox_piece(self.mailbox[to]) as usize
+            mailbox_piece(self.mailbox[to])
         };
 
-        // ── Restore moving piece to `from` ─────────────────────────────────────
-        self.pieces[us][piece] |=  from_bb;
-        self.pieces[us][piece] &= !to_bb;
-        self.by_color[us]      ^=  from_bb | to_bb;
-        self.occupied          |=  from_bb;
-        self.occupied          &= !to_bb;
+        // ── Move the piece back ────────────────────────────────────────────
+        self.pieces[us][piece] ^= from_bb | to_bb;
+        self.by_color[us]      ^= from_bb | to_bb;
+        self.occupied          ^= from_bb | to_bb;
         self.mailbox[from]      = mailbox_encode(us, piece);
         self.mailbox[to]        = EMPTY;
 
-        // ── Restore captured piece to `to` ─────────────────────────────────────
-        if mv.is_capture() && !mv.is_en_passant() {
-            let cap    = mv.captured();
-            self.pieces[them][cap] |= to_bb;
-            self.by_color[them]    |= to_bb;
-            self.occupied          |= to_bb;
-            self.mailbox[to]        = mailbox_encode(them, cap);
+        if flags & CAPTURE != 0 {
+            if flags == CAPTURE | EN_PASSANT {
+                let cap_sq = if us == WHITE { to - 8 } else { to + 8 };
+                let cap_bb = 1u64 << cap_sq;
+                self.pieces[them][PAWN] |= cap_bb;
+                self.by_color[them]     |= cap_bb;
+                self.occupied           |= cap_bb;
+                self.mailbox[cap_sq]     = mailbox_encode(them, PAWN);
+            } else {
+                let cap = mv.captured();
+                self.pieces[them][cap] |= to_bb;
+                self.by_color[them]    |= to_bb;
+                self.occupied          |= to_bb;
+                self.mailbox[to]        = mailbox_encode(them, cap);
+            }
+        } else if flags == CASTLING {
+            let (rook_from, rook_to) = castling_rook_squares(to);
+            let rook_bb = (1u64 << rook_from) | (1u64 << rook_to);
+            self.pieces[us][ROOK] ^= rook_bb;
+            self.by_color[us]     ^= rook_bb;
+            self.occupied         ^= rook_bb;
+            self.mailbox[rook_from] = mailbox_encode(us, ROOK);
+            self.mailbox[rook_to]   = EMPTY;
         }
+    }
 
-        // ── En passant: restore captured pawn ─────────────────────────────────
-        if mv.is_en_passant() {
-            let cap_sq = if us == WHITE { to - 8 } else { to + 8 };
-            let cap_bb = 1u64 << cap_sq;
-            self.pieces[them][PAWN] |= cap_bb;
-            self.by_color[them]     |= cap_bb;
-            self.occupied           |= cap_bb;
-            self.mailbox[cap_sq]     = mailbox_encode(them, PAWN);
+    /// True if the current position already occurred since the last capture or pawn move.
+    /// A single earlier occurrence counts, which is the usual convention inside a search.
+    pub fn is_repetition(&self) -> bool {
+        let n = self.history.len();
+        let limit = (self.halfmove_clock as usize).min(n);
+        // Same side to move and at least 4 plies back (2 plies cannot repeat a position).
+        let mut back = 4;
+        while back <= limit {
+            if self.history[n - back] == self.hash {
+                return true;
+            }
+            back += 2;
         }
+        false
+    }
 
-        // ── Castling: restore rook ─────────────────────────────────────────────
-        if mv.is_castling() {
-            let (rf, rt) = castling_rook_squares(us, to);
-            let rf_bb = 1u64 << rf;
-            let rt_bb = 1u64 << rt;
-            self.pieces[us][ROOK] ^= rf_bb | rt_bb;
-            self.by_color[us]     ^= rf_bb | rt_bb;
-            self.occupied         ^= rf_bb | rt_bb;
-            self.mailbox[rf]       = mailbox_encode(us, ROOK);
-            self.mailbox[rt]       = EMPTY;
+    /// Repetition rule for a search whose root position has history index `root`
+    /// (= `history.len()` at the root): one earlier occurrence at or after the root
+    /// is enough (the side to move could repeat again), but positions from the game
+    /// before the root only count on their third occurrence.
+    pub fn is_search_repetition(&self, root: usize) -> bool {
+        let n = self.history.len();
+        let limit = (self.halfmove_clock as usize).min(n);
+        let mut before_root = 0;
+        let mut back = 4;
+        while back <= limit {
+            let index = n - back;
+            if self.history[index] == self.hash {
+                if index >= root {
+                    return true;
+                }
+                before_root += 1;
+                if before_root == 2 {
+                    return true;
+                }
+            }
+            back += 2;
         }
+        false
+    }
+
+    /// Draw by repetition or by the fifty-move rule.
+    #[inline(always)]
+    pub fn is_draw(&self) -> bool {
+        self.halfmove_clock >= 100 || self.is_repetition()
     }
 
     pub fn calculate_hash(&self) -> u64 {
@@ -577,14 +533,15 @@ impl Board {
     }
 }
 
+/// Rook (from, to) squares for a castling move, given the king's destination.
 #[inline(always)]
-fn castling_rook_squares(us: usize, king_to: usize) -> (usize, usize) {
-    match (us, king_to as u8) {
-        (WHITE, G1) => (H1 as usize, F1 as usize),
-        (WHITE, C1) => (A1 as usize, D1 as usize),
-        (BLACK, G8) => (H8 as usize, F8 as usize),
-        (BLACK, C8) => (A8 as usize, D8 as usize),
-        _ => unreachable!("invalid castling king destination")
+fn castling_rook_squares(king_to: usize) -> (usize, usize) {
+    match king_to as u8 {
+        G1 => (H1 as usize, F1 as usize),
+        C1 => (A1 as usize, D1 as usize),
+        G8 => (H8 as usize, F8 as usize),
+        C8 => (A8 as usize, D8 as usize),
+        _ => unreachable!("invalid castling king destination"),
     }
 }
 

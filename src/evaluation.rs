@@ -50,8 +50,10 @@ impl Evaluation {
                 let sq = white.trailing_zeros() as usize;
                 white &= white - 1;
 
-                score.mg += MG_PST[piece][sq];
-                score.eg += EG_PST[piece][sq];
+                // The tables are laid out from White's view with a8 first (index 0),
+                // squares are numbered from a1 = 0, so White's squares are flipped.
+                score.mg += MG_PST[piece][sq ^ 56];
+                score.eg += EG_PST[piece][sq ^ 56];
             }
 
             let mut black = board.pieces[BLACK as usize][piece];
@@ -60,8 +62,8 @@ impl Evaluation {
                 let sq = black.trailing_zeros() as usize;
                 black &= black - 1;
 
-                score.mg -= MG_PST[piece][sq ^ 56];
-                score.eg -= EG_PST[piece][sq ^ 56];
+                score.mg -= MG_PST[piece][sq];
+                score.eg -= EG_PST[piece][sq];
             }
         }
     }

@@ -102,7 +102,5 @@ fn check_mask(board: &Board, king_sq: usize, checkers: u64) -> u64 {
                 }
             }
         }
-
-        _ => unreachable!(),
     }
 }

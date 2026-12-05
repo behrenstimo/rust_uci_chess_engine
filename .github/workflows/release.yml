@@ -1,0 +1,29 @@
+# Builds the engine for Windows and attaches the exe to a GitHub release
+# whenever a version tag (e.g. v1.0.0) is pushed.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      # AVX2/BMI2/POPCNT (Intel Haswell / AMD Zen and newer): about 3.5 % faster than the default target.
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release
+      - run: cargo build --release
+      - name: Rename exe
+        shell: pwsh
+        run: Copy-Item target/release/chess_engine.exe "chess_engine-${{ github.ref_name }}-windows-x86-64-v3.exe"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: chess_engine-${{ github.ref_name }}-windows-x86-64-v3.exe
+          generate_release_notes: true

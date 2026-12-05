@@ -13,6 +13,7 @@ pub struct InfoLine {
     pub score_mate: Option<i32>,
     pub nodes: Option<u64>,
     pub nps: Option<u64>,
+    pub time: Option<u64>,
     pub pv: Vec<String>,
 }
 
@@ -40,6 +41,7 @@ impl std::fmt::Display for UciResponse {
                 if let Some(m) = info.score_mate { write!(f, " score mate {m}")?; }
                 if let Some(n) = info.nodes { write!(f, " nodes {n}")?; }
                 if let Some(nps) = info.nps { write!(f, " nps {nps}")?; }
+                if let Some(t) = info.time { write!(f, " time {t}")?; }
                 if !info.pv.is_empty() {
                     write!(f, " pv {}", info.pv.join(" "))?;
                 }

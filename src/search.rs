@@ -1,64 +1,179 @@
 mod evaluation_result;
 mod transposition_table;
 mod move_picker;
+mod search_limits;
 
-use std::cmp::max;
+use std::{cmp::max, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 
-use crate::{board::Board, constants::*, context::Ctx, engine::SearchResult, evaluation::Evaluation, movegen::{moves::{Move, MoveList}, *}, search::transposition_table::{Bound, TranspositionTable}, uci::GoParams};
+use crate::{board::{Board, mailbox_piece}, constants::*, context::Ctx, engine::SearchResult, evaluation::Evaluation, movegen::{moves::{Move, MoveList}, *}, search::{move_picker::{loses_material, MovePicker, SearchHeuristics}, search_limits::SearchLimits, transposition_table::{Bound, TranspositionTable}}, uci::{GoParams, InfoLine, UciResponse}};
+
+/// Time, node and stop limits are checked every this many nodes (power of two).
+const CHECK_INTERVAL: u64 = 2048;
+
+/// Safety margin of delta pruning in the quiescence search.
+const DELTA_MARGIN: i32 = 200;
 
 pub struct Search {
     pub ctx: Ctx,
     transposition_table: TranspositionTable,
+    search_limits: SearchLimits,
+    /// Set from outside (UCI "stop"/"quit") to end the search as soon as possible.
+    pub stop: Arc<AtomicBool>,
+    /// Set as soon as a limit is hit; the running iteration is then discarded.
+    aborted: bool,
+    nodes: u64,
+    start_time: Instant,
+    /// Print UCI "info" lines after every finished iteration.
+    pub print_info: bool,
+    /// Killers and history tables for move ordering.
+    heuristics: SearchHeuristics,
+    /// Move played at each ply of the current line (for countermove/continuation history).
+    move_stack: [Move; MAX_PLY as usize],
+    /// `board.history.len()` at the root, to tell game history from the search path.
+    root_history_len: usize,
 }
 
 impl Search {
 
     pub fn init() -> Self {
-        Self { ctx: Ctx::init(), transposition_table: TranspositionTable::new(2 << 20) }
+        Self {
+            ctx: Ctx::init(),
+            transposition_table: TranspositionTable::new(2 << 20),
+            search_limits: SearchLimits::empty(),
+            stop: Arc::new(AtomicBool::new(false)),
+            aborted: false,
+            nodes: 0,
+            start_time: Instant::now(),
+            print_info: true,
+            heuristics: SearchHeuristics::new(),
+            move_stack: [Move::NULL; MAX_PLY as usize],
+            root_history_len: 0,
+        }
+    }
+
+    /// Forgets everything learned in earlier searches (ucinewgame, bench).
+    pub fn clear(&mut self) {
+        self.transposition_table.clear();
+        self.heuristics = SearchHeuristics::new();
     }
 
     pub fn find_best_move(&mut self, board: &mut Board, params: &GoParams) -> SearchResult {
-        let mut result = self.search_root(board, MAX_DEPTH);
+        self.start_time = Instant::now();
+        self.nodes = 0;
+        self.aborted = false;
+        self.search_limits = SearchLimits::init(params, board.side_to_move);
+        self.transposition_table.new_search();
+        self.heuristics.clear_killers();
+        self.root_history_len = board.history.len();
 
-        //for depth in 2..=MAX_DEPTH {
-        //    result = self.search_root(board, depth);
-        //}
+        // Without a depth limit the search runs until a time/node limit or "stop".
+        let max_depth = self.search_limits.depth.map_or(MAX_PLY - 1, |d| (d as i32).clamp(1, MAX_PLY - 1));
 
-        let score = result.score;
-        println!("Score: {score}");
-        result
-    }
+        // Iterative deepening: each iteration leaves its best moves in the TT,
+        // which the next, deeper iteration searches first.
+        let mut result: Option<SearchResult> = None;
 
-    fn search_root(&mut self, board: &mut Board, depth: i32) -> SearchResult {
-        let mut best_move = Move::NULL;
-        let mut alpha = -INF;
-        let beta = INF;
-        let mut moves = MoveList::default();
-        generate_legal_moves(&self.ctx, board, &mut moves);
+        for depth in 1..=max_depth {
+            let iteration = self.search_root(board, depth);
 
-        for mv in moves.moves[0..moves.len].iter().copied() {
-            let state = board.make_move(mv);
-            let score = -self.search(board, depth - 1, 1, -beta, -alpha);
-            board.unmake_move(mv, state);
+            if self.aborted {
+                // An unfinished iteration is only used if there is nothing better.
+                if result.is_none() {
+                    result = Some(iteration);
+                }
+                break;
+            }
 
-            if score > alpha {
-                alpha = score;
-                best_move = mv;
+            self.report(board, depth, &iteration);
+            result = Some(iteration);
 
-                if alpha >= beta {
+            if self.should_stop() {
+                break;
+            }
+
+            // A new iteration would most likely not finish in time.
+            if let Some(soft_time) = self.search_limits.soft_time {
+                if self.start_time.elapsed().as_millis() >= soft_time as u128 {
                     break;
                 }
             }
         }
 
-        SearchResult { best_move: best_move.to_uci(), ponder_move: None, score: alpha }
+        // UCI: after "go infinite" the best move may only be sent after "stop".
+        if self.search_limits.infinite {
+            while !self.stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        let mut result = result.expect("at least one iteration is always started");
+        result.nodes = self.nodes;
+        result
+    }
+
+    fn search_root(&mut self, board: &mut Board, depth: i32) -> SearchResult {
+        self.nodes += 1;
+        let mut alpha = -INF;
+        let beta = INF;
+        let mut moves = MoveList::default();
+        generate_legal_moves(&self.ctx, board, &mut moves);
+
+        if moves.len == 0 {
+            let score = if in_check(&self.ctx, board) { -MATE } else { 0 };
+            return SearchResult { best_move: "0000".into(), ponder_move: None, score, nodes: 0 };
+        }
+
+        // Best move of the previous iteration first.
+        let tt_move = self.transposition_table.probe(board.hash, 0, 0, alpha, beta).best_move;
+        let mut picker = MovePicker::new(board, &mut moves, tt_move, [Move::NULL; 2], Move::NULL, Move::NULL);
+
+        // Fallback in case the iteration is aborted before the first move is finished.
+        let mut best_move = Move::NULL;
+
+        while let Some(mv) = picker.next(&self.ctx, board, &self.heuristics) {
+            if best_move.is_null() {
+                best_move = mv;
+            }
+            self.move_stack[0] = mv;
+            let state = board.make_move(mv);
+            let score = -self.search(board, depth - 1, 1, -beta, -alpha);
+            board.unmake_move(mv, state);
+
+            if self.aborted {
+                break;
+            }
+
+            if score > alpha {
+                alpha = score;
+                best_move = mv;
+            }
+        }
+
+        if !self.aborted {
+            self.transposition_table.store(board.hash, depth, alpha, Bound::Exact, best_move, 0);
+        }
+        SearchResult { best_move: best_move.to_uci(), ponder_move: None, score: alpha, nodes: 0 }
     }
 
     fn search(&mut self, board: &mut Board, depth: i32, ply: i32, mut alpha: i32, beta: i32) -> i32 {
-        if depth == 0 {
+        if depth <= 0 {
             return self.quiescence(board, ply, alpha, beta);
         }
-        
+
+        if self.check_limits() {
+            return 0;
+        }
+
+        if board.is_search_repetition(self.root_history_len) {
+            return 0;
+        }
+        if board.halfmove_clock >= 100 {
+            return if is_checkmate(&self.ctx, board) { -MATE + ply } else { 0 };
+        }
+        if ply >= MAX_PLY - 1 {
+            return Evaluation::evaluate(board);
+        }
+
         let alpha_original = alpha;
         let probe = self.transposition_table.probe(board.hash, depth, ply, alpha, beta);
         if let Some(score) = probe.cutoff {
@@ -69,20 +184,38 @@ impl Search {
         generate_legal_moves(&self.ctx, board, &mut moves);
 
         if moves.len == 0 {
-            if is_attacked(&self.ctx, board, board.pieces[board.side_to_move][KING].trailing_zeros() as usize, board.side_to_move ^ 1, board.occupied) {
-                return - MATE + ply;
-            } else {
-                return 0;
-            }
+            return if in_check(&self.ctx, board) { -MATE + ply } else { 0 };
         }
+
+        let ply_index = ply as usize;
+        let previous_move = self.move_stack[ply_index - 1];
+        let mut picker = MovePicker::new(
+            board,
+            &mut moves,
+            probe.best_move,
+            self.heuristics.killers[ply_index],
+            self.heuristics.countermove(board, previous_move),
+            previous_move,
+        );
 
         let mut best_move = Move::NULL;
         let mut best_score: i32 = -INF;
 
-        for mv in moves.moves[0..moves.len].iter().copied() {
+        // Moves searched without a cutoff; they get a history malus on a later cutoff.
+        // Quiet moves are collected from the front, captures from the back.
+        let mut tried = [Move::NULL; MAX_MOVES];
+        let mut quiet_count = 0;
+        let mut capture_start = MAX_MOVES;
+
+        while let Some(mv) = picker.next(&self.ctx, board, &self.heuristics) {
+            self.move_stack[ply_index] = mv;
             let state = board.make_move(mv);
             let score = -self.search(board, depth - 1, ply + 1, -beta, -alpha);
             board.unmake_move(mv, state);
+
+            if self.aborted {
+                return 0;
+            }
 
             if score > best_score {
                 best_score = score;
@@ -92,11 +225,24 @@ impl Search {
             alpha = max(score, alpha);
 
             if alpha >= beta {
+                if mv.is_capture() {
+                    self.heuristics.update_capture(board, depth, mv, &tried[capture_start..]);
+                } else if !mv.is_promotion() {
+                    self.heuristics.update_quiet(board, ply_index, depth, mv, &tried[..quiet_count], previous_move);
+                }
                 break;
+            }
+
+            if mv.is_capture() {
+                capture_start -= 1;
+                tried[capture_start] = mv;
+            } else if !mv.is_promotion() {
+                tried[quiet_count] = mv;
+                quiet_count += 1;
             }
         }
 
-        let flag =  if best_score <= alpha_original {
+        let flag = if best_score <= alpha_original {
             Bound::Upper
         } else if best_score >= beta {
             Bound::Lower
@@ -110,19 +256,33 @@ impl Search {
     }
 
     fn quiescence(&mut self, board: &mut Board, ply: i32, mut alpha: i32, beta: i32) -> i32 {
-        let in_check = is_attacked(
-            &self.ctx,
-            board,
-            board.pieces[board.side_to_move][KING]
-                .trailing_zeros() as usize,
-            board.side_to_move ^ 1,
-            board.occupied,
-        );
+        if self.check_limits() {
+            return 0;
+        }
+
+        // Only quiet evasions advance the clock here, so this is rare.
+        if board.halfmove_clock >= 100 {
+            return if is_checkmate(&self.ctx, board) { -MATE + ply } else { 0 };
+        }
+
+        let alpha_original = alpha;
+        let probe = self.transposition_table.probe(board.hash, 0, ply, alpha, beta);
+        if let Some(score) = probe.cutoff {
+            return score;
+        }
+
+        if ply >= MAX_PLY - 1 {
+            return Evaluation::evaluate(board);
+        }
+
+        let in_check = in_check(&self.ctx, board);
+        let mut stand_pat = -INF;
 
         if !in_check {
-            let stand_pat = Evaluation::evaluate(board);
+            stand_pat = Evaluation::evaluate(board);
 
             if stand_pat >= beta {
+                self.transposition_table.store(board.hash, 0, stand_pat, Bound::Lower, Move::NULL, ply);
                 return stand_pat;
             }
 
@@ -131,20 +291,12 @@ impl Search {
             }
         }
 
+        // In check every evasion is searched, otherwise only captures.
         let mut moves = MoveList::default();
-
         if in_check {
-            generate_legal_moves(
-                &self.ctx,
-                board,
-                &mut moves,
-            );
+            generate_legal_moves(&self.ctx, board, &mut moves);
         } else {
-            generate_captures(
-                &self.ctx,
-                board,
-                &mut moves,
-            );
+            generate_captures(&self.ctx, board, &mut moves);
         }
 
         if moves.len == 0 {
@@ -152,30 +304,185 @@ impl Search {
                 return -MATE + ply;
             }
 
+            self.store_qsearch(board.hash, alpha, alpha_original, beta, Move::NULL, ply);
             return alpha;
         }
 
-        for mv in moves.moves[..moves.len].iter().copied() {
+        let mut scores = [0i32; MAX_MOVES];
+        for i in 0..moves.len {
+            let mv = moves.moves[i];
+            scores[i] = if mv == probe.best_move { i32::MAX } else { mvv_lva(board, mv) };
+        }
+
+        let mut best_move = Move::NULL;
+
+        for i in 0..moves.len {
+            // Selection sort step: the best remaining move is often enough for a cutoff.
+            let mut best = i;
+            for j in i + 1..moves.len {
+                if scores[j] > scores[best] {
+                    best = j;
+                }
+            }
+            moves.moves.swap(i, best);
+            scores.swap(i, best);
+            let mv = moves.moves[i];
+
+            if !in_check && mv.is_capture() {
+                // Delta pruning: even winning the piece for free does not reach alpha.
+                if !mv.is_promotion() && stand_pat + PIECE_VALUE[mv.captured()] + DELTA_MARGIN <= alpha {
+                    continue;
+                }
+
+                // SEE pruning: skip captures that lose material.
+                if loses_material(&self.ctx, board, mv) {
+                    continue;
+                }
+            }
+
             let state = board.make_move(mv);
-
-            let score = -self.quiescence(
-                board,
-                ply + 1,
-                -beta,
-                -alpha,
-            );
-
+            let score = -self.quiescence(board, ply + 1, -beta, -alpha);
             board.unmake_move(mv, state);
 
+            if self.aborted {
+                return 0;
+            }
+
             if score >= beta {
+                self.transposition_table.store(board.hash, 0, score, Bound::Lower, mv, ply);
                 return score;
             }
 
             if score > alpha {
                 alpha = score;
+                best_move = mv;
             }
         }
 
+        // In check, if every evasion was searched and alpha was never raised, alpha
+        // is still a correct upper bound, because the best evasion scored at most alpha.
+        self.store_qsearch(board.hash, alpha, alpha_original, beta, best_move, ply);
         alpha
     }
+
+    fn store_qsearch(&mut self, hash: u64, score: i32, alpha_original: i32, beta: i32, best_move: Move, ply: i32) {
+        let bound = if score <= alpha_original { Bound::Upper } else if score >= beta { Bound::Lower } else { Bound::Exact };
+        self.transposition_table.store(hash, 0, score, bound, best_move, ply);
+    }
+
+    /// Counts the node and checks the limits every `CHECK_INTERVAL` nodes.
+    /// Returns true if the search has to be aborted.
+    #[inline(always)]
+    fn check_limits(&mut self) -> bool {
+        self.nodes += 1;
+        if self.nodes & (CHECK_INTERVAL - 1) == 0 && self.should_stop() {
+            self.aborted = true;
+        }
+        self.aborted
+    }
+
+    #[inline(always)]
+    fn should_stop(&mut self) -> bool {
+        if self.stop.load(Ordering::Relaxed) {
+            return true;
+        }
+
+        if let Some(nodes) = self.search_limits.nodes {
+            if self.nodes >= nodes {
+                return true;
+            }
+        }
+
+        if let Some(movetime) = self.search_limits.movetime {
+            if self.start_time.elapsed().as_millis() >= movetime.into() {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    /// Prints the UCI "info" line of a finished iteration.
+    fn report(&self, board: &mut Board, depth: i32, result: &SearchResult) {
+        if !self.print_info {
+            return;
+        }
+
+        let elapsed = self.start_time.elapsed().as_millis() as u64;
+        let (score_cp, score_mate) = if result.score >= MATE - MAX_PLY {
+            (None, Some((MATE - result.score + 1) / 2))
+        } else if result.score <= -MATE + MAX_PLY {
+            (None, Some(-(MATE + result.score) / 2))
+        } else {
+            (Some(result.score), None)
+        };
+
+        let info = InfoLine {
+            depth: Some(depth as u32),
+            score_cp,
+            score_mate,
+            nodes: Some(self.nodes),
+            nps: Some(self.nodes * 1000 / elapsed.max(1)),
+            time: Some(elapsed),
+            pv: self.principal_variation(board, depth as usize),
+        };
+        println!("{}", UciResponse::Info(info));
+    }
+
+    /// Follows the best moves stored in the TT, starting at the root.
+    fn principal_variation(&self, board: &mut Board, max_len: usize) -> Vec<String> {
+        let mut pv = Vec::new();
+        let mut played = Vec::new();
+
+        while pv.len() < max_len {
+            let mv = self.transposition_table.probe(board.hash, 0, 0, -INF, INF).best_move;
+            let mut moves = MoveList::default();
+            generate_legal_moves(&self.ctx, board, &mut moves);
+            // Also guards against hash collisions.
+            if mv.is_null() || !moves.moves[..moves.len].contains(&mv) {
+                break;
+            }
+
+            pv.push(mv.to_uci());
+            played.push((mv, board.make_move(mv)));
+
+            if board.is_repetition() {
+                break;
+            }
+        }
+
+        while let Some((mv, state)) = played.pop() {
+            board.unmake_move(mv, state);
+        }
+        pv
+    }
+}
+
+#[inline(always)]
+fn in_check(ctx: &Ctx, board: &Board) -> bool {
+    let king_sq = board.pieces[board.side_to_move][KING].trailing_zeros() as usize;
+    is_attacked(ctx, board, king_sq, board.side_to_move ^ 1, board.occupied)
+}
+
+fn is_checkmate(ctx: &Ctx, board: &Board) -> bool {
+    if !in_check(ctx, board) {
+        return false;
+    }
+    let mut moves = MoveList::default();
+    generate_legal_moves(ctx, board, &mut moves);
+    moves.len == 0
+}
+
+/// Most valuable victim / least valuable attacker. Quiet moves (only searched in check) get 0.
+#[inline(always)]
+fn mvv_lva(board: &Board, mv: Move) -> i32 {
+    let mut score = 0;
+    if mv.is_capture() {
+        let attacker = mailbox_piece(board.mailbox[mv.from()]) as i32;
+        score += 1_000 + 8 * mv.captured() as i32 - attacker;
+    }
+    if mv.is_promotion() {
+        score += 2_000 + mv.promoted() as i32;
+    }
+    score
 }

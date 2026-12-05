@@ -17,7 +17,7 @@ impl MoveList {
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct Move(pub u32);
 
 impl Move {
@@ -55,13 +55,10 @@ impl Move {
 
     #[inline(always)]
     pub fn promoted(self) -> PieceType {
-        match self.flags() & 0b111 {
-            PROMOTE_KNIGHT => KNIGHT,
-            PROMOTE_BISHOP => BISHOP,
-            PROMOTE_ROOK   => ROOK,
-            PROMOTE_QUEEN  => QUEEN,
-            _ => unreachable!(),
-        }
+        // PROMOTE_QUEEN(4) -> QUEEN(4), PROMOTE_ROOK(5) -> ROOK(3),
+        // PROMOTE_BISHOP(6) -> BISHOP(2), PROMOTE_KNIGHT(7) -> KNIGHT(1)
+        debug_assert!(self.is_promotion());
+        8 - (self.flags() & PROMOTION_MASK) as PieceType
     }
 
     #[inline(always)]

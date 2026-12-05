@@ -1,4 +1,4 @@
-use chess_engine::{engine::Engine, movegen::moves::{Move, MoveList}};
+use chess_engine::{board::Board, context::Ctx, engine::Engine, movegen::moves::{Move, MoveList}, perft::perft_divide};
 pub use chess_engine::uci;
 
 const DEBUG: bool = true;
@@ -84,43 +84,10 @@ fn check_pos() {
     test_sequence(CHECK_FEN, 7);
 }
 
-#[test]
-fn perft_startpos() {
-    let expected_nodes = vec![1, 20, 400, 8902, 197281, 4865609];//, 119060324, 3195901860];
-    perft_sequence(STARTPOS_FEN, &expected_nodes);
-}
+// Perft node counts are checked in tests/perft_tests.rs.
 
 #[test]
-fn perft_1() {
-    let expected_nodes = vec![1, 48, 2039, 97862, 4085603, 193690690];
-    perft_sequence("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - ", &expected_nodes);
-}
-
-#[test]
-fn perft_2() {
-    let expected_nodes = vec![1, 14, 191, 2812, 43238, 674624, 11030083];//, 178633661, 3009794393];
-    perft_sequence("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1 ", &expected_nodes);
-}
-
-#[test]
-fn perft_3() {
-    let expected_nodes = vec![1, 6, 264, 9467, 422333, 15833292, 706045033];
-    perft_sequence("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1", &expected_nodes);
-}
-
-#[test]
-fn perft_4() {
-    let expected_nodes = vec![1, 44, 1486, 62379, 2103487, 89941194];
-    perft_sequence("rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8 ", &expected_nodes);
-}
-
-#[test]
-fn perft_5() {
-    let expected_nodes = vec![1, 46, 2079, 89890, 3894594, 164075551];
-    perft_sequence("r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10 ", &expected_nodes);
-}
-
-#[test]
+#[ignore = "slow debug helper: ~119M nodes"]
 fn perft_print_divide() {
     print_divide(STARTPOS_FEN, 6);
 }
@@ -153,144 +120,10 @@ fn test_sequence(fen: &str, expected_move_count: usize) {
     assert_eq!(moves.len, expected_move_count);
 }
 
-fn perft_sequence(fen: &str, expected_nodes: &Vec<usize>) {
-    let mut engine = Engine::new();
-    engine.set_position(fen, &NO_MOVES);
-    let depth = expected_nodes.capacity();
-    let mut nodes = vec![0usize; depth];
-    nodes[0] = 1;
-    compute_nodes(&mut engine, 1, depth, &mut nodes);
-
-    for i in 0..depth {
-        assert_eq!(expected_nodes[i], nodes[i], "Perft mismatch at depth {}", i,);
-    }
-}
-
-fn compute_nodes(engine: &mut Engine, depth: usize, max_depth: usize, nodes: &mut [usize]) {
-    if depth >= max_depth {
-        return;
-    }
-
-    let mut moves = MoveList {
-        moves: [Move(0); 256],
-        len: 0,
-    };
-
-    engine.get_legal_moves(&mut moves);
-
-    for &mv in moves.moves[..moves.len].iter() {
-        let saved = {
-            let board = engine.get_board();
-            board.make_move(mv)
-        };
-
-        nodes[depth] += 1;
-
-        compute_nodes(
-            engine,
-            depth + 1,
-            max_depth,
-            nodes,
-        );
-
-        {
-            let board = engine.get_board();
-            board.unmake_move(mv, saved);
-        }
-    }
-}
-
-fn perft_divide(fen: &str, depth: usize) -> Vec<(String, usize)> {
-    let mut engine = Engine::new();
-    engine.set_position(fen, &NO_MOVES);
-
-    let mut moves = MoveList {
-        moves: [Move(0); 256],
-        len: 0,
-    };
-    engine.get_legal_moves(&mut moves);
-
-    let mut results = Vec::with_capacity(moves.len);
-
-    for &mv in moves.moves[..moves.len].iter() {
-        let saved = {
-            let board = engine.get_board();
-            board.make_move(mv)
-        };
-
-        let count = if depth > 1 {
-            count_nodes(&mut engine, depth - 1)
-        } else {
-            1
-        };
-
-        {
-            let board = engine.get_board();
-            board.unmake_move(mv, saved);
-        }
-
-        results.push((move_to_uci(mv), count));
-    }
-
-    results
-}
-
-fn count_nodes(engine: &mut Engine, depth: usize) -> usize {
-    if depth == 0 {
-        return 1;
-    }
-
-    let mut moves = MoveList {
-        moves: [Move(0); 256],
-        len: 0,
-    };
-    engine.get_legal_moves(&mut moves);
-
-    let mut total = 0;
-
-    for &mv in moves.moves[..moves.len].iter() {
-        let saved = {
-            let board = engine.get_board();
-            board.make_move(mv)
-        };
-
-        total += count_nodes(engine, depth - 1);
-
-        {
-            let board = engine.get_board();
-            board.unmake_move(mv, saved);
-        }
-    }
-
-    total
-}
-
-fn move_to_uci(mv: Move) -> String {
-    let from = mv.from() as usize;
-    let to = mv.to() as usize;
-
-    let sq_to_str = |sq: usize| -> String {
-        let file = (b'a' + (sq % 8) as u8) as char;
-        let rank = (b'1' + (sq / 8) as u8) as char;
-        format!("{}{}", file, rank)
-    };
-
-    let mut s = format!("{}{}", sq_to_str(from), sq_to_str(to));
-    if mv.is_promotion() {
-        s.push(match mv.promoted() {
-            KNIGHT => 'n',
-            BISHOP => 'b',
-            ROOK => 'r',
-            QUEEN => 'q',
-            _ => ' ',
-        });
-    }
-    s
-}
-
-fn print_divide(fen: &str, depth: usize) {
-    let results = perft_divide(fen, depth);
-    let total: usize = results.iter().map(|(_, c)| c).sum();
+fn print_divide(fen: &str, depth: u32) {
+    let ctx = Ctx::init();
+    let results = perft_divide(&ctx, &mut Board::from_fen(fen), depth);
+    let total: u64 = results.iter().map(|(_, c)| c).sum();
 
     for (mv_str, count) in &results {
         println!("{}: {}", mv_str, count);

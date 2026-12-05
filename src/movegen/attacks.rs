@@ -1,10 +1,10 @@
-pub const KNIGHT_ATTACKS: [u64; 64] = generate_knight_attacks();
-pub const KING_ATTACKS: [u64; 64] = generate_king_attacks();
+pub static KNIGHT_ATTACKS: [u64; 64] = generate_knight_attacks();
+pub static KING_ATTACKS: [u64; 64] = generate_king_attacks();
 pub const WHITE_PAWN_ATTACKS: [u64; 64] = generate_white_pawn_attacks();
 pub const BLACK_PAWN_ATTACKS: [u64; 64] = generate_black_pawn_attacks();
-pub const PAWN_ATTACKS: [[u64; 64]; 2] = [WHITE_PAWN_ATTACKS, BLACK_PAWN_ATTACKS];
-pub const BETWEEN: [[u64; 64]; 64] = generate_between();
-pub const LINE: [[u64; 64]; 64] = generate_line();
+pub static PAWN_ATTACKS: [[u64; 64]; 2] = [WHITE_PAWN_ATTACKS, BLACK_PAWN_ATTACKS];
+pub static BETWEEN: [[u64; 64]; 64] = generate_between();
+pub static LINE: [[u64; 64]; 64] = generate_line();
 
 const fn generate_knight_attacks() -> [u64; 64] {
     let mut table = [0; 64];

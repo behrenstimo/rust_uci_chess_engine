@@ -9,19 +9,25 @@ pub enum UciCommand {
     Quit,
     SetOption { name: String, value: Option<String> },
     PonderHit,
+    /// Non-standard: `bench [depth]` searches a fixed set of positions.
+    Bench(Option<u32>),
     Unknown(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GoParams {
-    pub depth: Option<u32>,
-    pub movetime: Option<u64>,
     pub wtime: Option<u64>,
     pub btime: Option<u64>,
     pub winc: Option<u64>,
     pub binc: Option<u64>,
-    pub infinite: bool,
+
+    pub depth: Option<u32>,
+    pub movestogo: Option<u64>,
+    pub movetime: Option<u64>,
     pub nodes: Option<u64>,
+
+    pub mate: Option<u8>,
+    pub infinite: bool,
 }
 
 impl UciCommand {
@@ -39,6 +45,7 @@ impl UciCommand {
             Some("position") => Self::parse_position(tokens),
             Some("go") => UciCommand::Go(Self::parse_go(tokens)),
             Some("setoption") => Self::parse_setoption(tokens),
+            Some("bench") => UciCommand::Bench(tokens.next().and_then(|d| d.parse().ok())),
             _ => UciCommand::Unknown(line.to_string()),
         }
     }
@@ -69,13 +76,15 @@ impl UciCommand {
         let mut params = GoParams::default();
         while let Some(tok) = tokens.next() {
             match tok {
-                "depth" => params.depth = tokens.next().and_then(|v| v.parse().ok()),
-                "movetime" => params.movetime = tokens.next().and_then(|v| v.parse().ok()),
                 "wtime" => params.wtime = tokens.next().and_then(|v| v.parse().ok()),
                 "btime" => params.btime = tokens.next().and_then(|v| v.parse().ok()),
                 "winc" => params.winc = tokens.next().and_then(|v| v.parse().ok()),
                 "binc" => params.binc = tokens.next().and_then(|v| v.parse().ok()),
+                "depth" => params.depth = tokens.next().and_then(|v| v.parse().ok()),
+                "movetime" => params.movetime = tokens.next().and_then(|v| v.parse().ok()),
+                "movestogo" => params.movestogo = tokens.next().and_then(|v| v.parse().ok()),
                 "nodes" => params.nodes = tokens.next().and_then(|v| v.parse().ok()),
+                "mate" => params.mate = tokens.next().and_then(|v| v.parse().ok()),
                 "infinite" => params.infinite = true,
                 _ => {}
             }

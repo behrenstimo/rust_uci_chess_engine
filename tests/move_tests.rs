@@ -50,8 +50,9 @@ fn promotion_capture() {
 
 #[test]
 fn random_moves() {
+    let mut engine = Engine::new();
     for _i in 0..100 {
-        random_move_sequence(STARTPOS_FEN, 100);
+        random_move_sequence(&mut engine, STARTPOS_FEN, 100);
     }
 }
 
@@ -139,8 +140,7 @@ fn test_sequence(fen: &str, uci_moves: &[&str]) {
     }
 }
 
-fn random_move_sequence(fen: &str, depth: usize) {
-    let mut engine = Engine::new();
+fn random_move_sequence(engine: &mut Engine, fen: &str, depth: usize) {
     engine.set_position(fen, &NO_MOVES);
 
     let mut irreversible_states = Vec::with_capacity(depth);
@@ -161,7 +161,7 @@ fn random_move_sequence(fen: &str, depth: usize) {
         irreversible_states.push(board.make_move(mv));
         moves.push(mv);
 
-        assert_eq!(board.hash, board.calculate_hash(), "Hash mismatch after unmaking {}", mv.to_uci());
+        assert_eq!(board.hash, board.calculate_hash(), "Hash mismatch after making {}", mv.to_uci());
     }
 
     let board = engine.get_board();
