@@ -5,7 +5,7 @@ mod search_limits;
 
 use std::{cmp::max, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 
-use crate::{board::{Board, mailbox_piece}, constants::*, context::Ctx, engine::SearchResult, evaluation::Evaluation, movegen::{moves::{Move, MoveList}, *}, search::{move_picker::{loses_material, MovePicker, SearchHeuristics}, search_limits::SearchLimits, transposition_table::{Bound, TranspositionTable}}, uci::{GoParams, InfoLine, UciResponse}};
+use crate::{board::{Board, mailbox_piece}, constants::*, context::Ctx, engine::SearchResult, evaluation::{Evaluation, PawnTable}, movegen::{moves::{Move, MoveList}, *}, search::{move_picker::{loses_material, MovePicker, SearchHeuristics}, search_limits::SearchLimits, transposition_table::{Bound, TranspositionTable}}, uci::{GoParams, InfoLine, UciResponse}};
 
 /// Time, node and stop limits are checked every this many nodes (power of two).
 const CHECK_INTERVAL: u64 = 2048;
@@ -36,6 +36,7 @@ const ASPIRATION_WINDOW: i32 = 50;
 pub struct Search {
     pub ctx: Ctx,
     transposition_table: TranspositionTable,
+    pawn_table: PawnTable,
     search_limits: SearchLimits,
     /// Set from outside (UCI "stop"/"quit") to end the search as soon as possible.
     pub stop: Arc<AtomicBool>,
@@ -61,6 +62,7 @@ impl Search {
         Self {
             ctx: Ctx::init(),
             transposition_table: TranspositionTable::new(2 << 20),
+            pawn_table: PawnTable::new(),
             search_limits: SearchLimits::empty(),
             stop: Arc::new(AtomicBool::new(false)),
             aborted: false,
@@ -261,7 +263,7 @@ impl Search {
             return if is_checkmate(&self.ctx, board) { -MATE + ply } else { 0 };
         }
         if ply >= MAX_PLY - 1 {
-            return Evaluation::evaluate(board);
+            return Evaluation::evaluate(&self.ctx, board, &mut self.pawn_table);
         }
 
         let alpha_original = alpha;
@@ -274,7 +276,7 @@ impl Search {
         let previous_move = self.move_stack[ply_index - 1];
         let in_check = in_check(&self.ctx, board);
         let pv_node = beta - alpha > 1;
-        let static_eval = if in_check { -INF } else { Evaluation::evaluate(board) };
+        let static_eval = if in_check { -INF } else { Evaluation::evaluate(&self.ctx, board, &mut self.pawn_table) };
 
         // Reverse futility pruning: close to the leaves, a position far above beta will
         // stay above it. Not in PV nodes, in check or when mate scores are at stake.
@@ -433,14 +435,14 @@ impl Search {
         }
 
         if ply >= MAX_PLY - 1 {
-            return Evaluation::evaluate(board);
+            return Evaluation::evaluate(&self.ctx, board, &mut self.pawn_table);
         }
 
         let in_check = in_check(&self.ctx, board);
         let mut stand_pat = -INF;
 
         if !in_check {
-            stand_pat = Evaluation::evaluate(board);
+            stand_pat = Evaluation::evaluate(&self.ctx, board, &mut self.pawn_table);
 
             if stand_pat >= beta {
                 self.transposition_table.store(board.hash, 0, stand_pat, Bound::Lower, Move::NULL, ply);

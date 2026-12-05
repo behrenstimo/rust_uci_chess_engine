@@ -18,6 +18,8 @@ pub struct Board {
     pub halfmove_clock: u8,
     pub fullmove_number: u16,
     pub hash: u64,
+    /// Zobrist hash of the pawns only (for the pawn hash table of the evaluation).
+    pub pawn_key: u64,
     /// Material + piece-square sum from White's view (see evaluation::PSQT), kept up to date like the hash.
     pub psqt: EvalScore,
     /// Hashes of all earlier positions (game + search path), for repetition detection.
@@ -108,6 +110,7 @@ impl Board {
             halfmove_clock: 0,
             fullmove_number: 1, // FEN standard: starts at 1
             hash: 0,
+            pawn_key: Self::calculate_pawn_key(&pieces),
             psqt: Evaluation::psqt(&pieces),
             history: Vec::with_capacity(512),
         };
@@ -207,6 +210,7 @@ impl Board {
             halfmove_clock: halfmove.parse().unwrap_or(0),
             fullmove_number: fullmove.parse().unwrap_or(1),
             hash: 0,
+            pawn_key: Self::calculate_pawn_key(&pieces),
             psqt: Evaluation::psqt(&pieces),
             history: Vec::with_capacity(512),
         };
@@ -302,6 +306,7 @@ impl Board {
             en_passant:     self.en_passant,
             halfmove_clock: self.halfmove_clock,
             hash:           self.hash,
+            pawn_key:       self.pawn_key,
             psqt:           self.psqt,
         };
 
@@ -340,6 +345,9 @@ impl Board {
             self.occupied          ^= to_bb;
             hash ^= ZOBRIST.piece[them][cap][to];
             self.psqt -= PSQT[them][cap][to];
+            if cap == PAWN {
+                self.pawn_key ^= ZOBRIST.piece[them][PAWN][to];
+            }
         }
 
         // ── Move the piece ─────────────────────────────────────────────────
@@ -350,6 +358,9 @@ impl Board {
         self.mailbox[to]        = mailbox_encode(us, piece);
         hash ^= ZOBRIST.piece[us][piece][from] ^ ZOBRIST.piece[us][piece][to];
         self.psqt += PSQT[us][piece][to] - PSQT[us][piece][from];
+        if piece == PAWN {
+            self.pawn_key ^= ZOBRIST.piece[us][PAWN][from] ^ ZOBRIST.piece[us][PAWN][to];
+        }
 
         // ── Special moves ──────────────────────────────────────────────────
         if flags & (DOUBLE_PUSH | EN_PASSANT | CASTLING | PROMOTION_MASK) != 0 {
@@ -365,6 +376,7 @@ impl Board {
                 self.occupied           ^= cap_bb;
                 self.mailbox[cap_sq]     = EMPTY;
                 hash ^= ZOBRIST.piece[them][PAWN][cap_sq];
+                self.pawn_key ^= ZOBRIST.piece[them][PAWN][cap_sq];
                 self.psqt -= PSQT[them][PAWN][cap_sq];
             } else if flags == CASTLING {
                 // Move the rook; the king was already moved above
@@ -385,6 +397,7 @@ impl Board {
                 self.mailbox[to]           = mailbox_encode(us, promoted);
                 hash ^= ZOBRIST.piece[us][PAWN][to] ^ ZOBRIST.piece[us][promoted][to];
                 self.psqt += PSQT[us][promoted][to] - PSQT[us][PAWN][to];
+                self.pawn_key ^= ZOBRIST.piece[us][PAWN][to];
             }
         }
 
@@ -413,6 +426,7 @@ impl Board {
             en_passant:     self.en_passant,
             halfmove_clock: self.halfmove_clock,
             hash:           self.hash,
+            pawn_key:       self.pawn_key,
             psqt:           self.psqt,
         };
 
@@ -441,6 +455,7 @@ impl Board {
         self.en_passant     = saved.en_passant;
         self.halfmove_clock = saved.halfmove_clock;
         self.hash           = saved.hash;
+        self.pawn_key       = saved.pawn_key;
         self.psqt           = saved.psqt;
 
         let us   = self.side_to_move ^ 1;
@@ -541,6 +556,19 @@ impl Board {
     #[inline(always)]
     pub fn is_draw(&self) -> bool {
         self.halfmove_clock >= 100 || self.is_repetition()
+    }
+
+    pub fn calculate_pawn_key(pieces: &[[u64; 6]; 2]) -> u64 {
+        let mut key = 0;
+        for color in 0..2 {
+            let mut bb = pieces[color][PAWN];
+            while bb != 0 {
+                let sq = bb.trailing_zeros() as usize;
+                bb &= bb - 1;
+                key ^= ZOBRIST.piece[color][PAWN][sq];
+            }
+        }
+        key
     }
 
     pub fn calculate_hash(&self) -> u64 {

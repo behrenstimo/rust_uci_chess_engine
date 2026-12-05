@@ -74,6 +74,7 @@ fn assert_consistent(ctx: &Ctx, board: &Board) {
 
     assert_eq!(board.hash, board.calculate_hash(), "incremental hash differs\n{board}");
     assert_eq!(board.psqt, Evaluation::psqt(&board.pieces), "incremental evaluation differs\n{board}");
+    assert_eq!(board.pawn_key, Board::calculate_pawn_key(&board.pieces), "pawn key differs\n{board}");
 
     // The side that just moved must not be in check.
     let them = board.side_to_move ^ 1;
