@@ -155,6 +155,60 @@ fn stop_flag_still_returns_a_legal_move() {
     assert_legal(&mut engine, &r.best_move);
 }
 
+// ── Opening book ──────────────────────────────────────────────────────────────
+
+const START: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+
+#[test]
+fn book_varies_the_opening() {
+    let mut engine = Engine::new();
+    let mut first_moves = std::collections::HashSet::new();
+    for _ in 0..200 {
+        engine.set_position(START, &[]);
+        // Without the book a depth 30 search would not finish in time.
+        let r = engine.go(depth(30));
+        assert_eq!(r.nodes, 0, "{} is not a book move", r.best_move);
+        first_moves.insert(r.best_move);
+    }
+    // Rare first moves (1.g4, 1.Nh3, ...) are in the book, but the engine does not play them.
+    assert!(first_moves.len() >= 3, "{first_moves:?}");
+    for mv in &first_moves {
+        assert!(["e2e4", "d2d4", "c2c4", "g1f3"].contains(&mv.as_str()), "{mv}");
+    }
+}
+
+#[test]
+fn book_follows_the_game() {
+    let mut engine = Engine::new();
+    // Deep in the Najdorf (English attack), and a reply to a rare move.
+    let lines = [
+        "e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6 c1e3 e7e5 d4b3",
+        "g2g4",
+    ];
+    for line in lines {
+        let moves: Vec<String> = line.split_whitespace().map(String::from).collect();
+        engine.set_position(START, &moves);
+        let r = engine.go(depth(30));
+        assert_eq!(r.nodes, 0, "{} is not a book move after {line}", r.best_move);
+        assert_legal(&mut engine, &r.best_move);
+    }
+}
+
+#[test]
+fn book_can_be_disabled() {
+    let mut engine = Engine::new();
+    engine.set_option("OwnBook", Some("false".into()));
+    engine.set_position(START, &[]);
+    assert!(engine.go(depth(3)).nodes > 0);
+
+    engine.set_option("OwnBook", Some("true".into()));
+    assert_eq!(engine.go(depth(3)).nodes, 0);
+    // Analysis always searches.
+    let stop = engine.stop_handle();
+    stop.store(true, Ordering::Relaxed);
+    assert!(engine.go(GoParams { infinite: true, ..Default::default() }).nodes > 0);
+}
+
 // ── General ───────────────────────────────────────────────────────────────────
 
 #[test]

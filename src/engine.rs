@@ -2,6 +2,7 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Instant;
 
 use crate::board::Board;
+use crate::book::OpeningBook;
 use crate::movegen::generate_legal_moves;
 use crate::movegen::moves::MoveList;
 use crate::search::Search;
@@ -10,7 +11,9 @@ use crate::uci::GoParams;
 pub struct Engine {
     board: Board,
     search: Search,
-    // search_state, transposition table, options, etc. go here
+    book: OpeningBook,
+    /// UCI option `OwnBook`: play moves from the built-in opening book.
+    own_book: bool,
 }
 
 pub struct SearchResult {
@@ -44,9 +47,12 @@ pub struct BenchResult {
 
 impl Engine {
     pub fn new() -> Self {
+        let search = Search::init();
         Self {
             board: Board::startpos(),
-            search: Search::init(),
+            book: OpeningBook::new(&search.ctx),
+            search,
+            own_book: true,
         }
     }
 
@@ -63,9 +69,20 @@ impl Engine {
         }
     }
 
+    /// Plays a book move if there is one, otherwise searches.
+    /// `go infinite` (analysis) always searches.
+    pub fn go(&mut self, params: GoParams) -> SearchResult {
+        if self.own_book && !params.infinite {
+            if let Some(mv) = self.book.pick(&self.search.ctx, &self.board) {
+                return SearchResult { best_move: mv.to_uci(), ponder_move: None, score: 0, nodes: 0 };
+            }
+        }
+        self.search_position(params)
+    }
+
     /// Searches on a separate thread: the recursion (up to MAX_PLY plies with a
     /// MovePicker per node) needs more stack than the 1 MB main thread on Windows has.
-    pub fn go(&mut self, params: GoParams) -> SearchResult {
+    fn search_position(&mut self, params: GoParams) -> SearchResult {
         let (search, board) = (&mut self.search, &mut self.board);
         std::thread::scope(|scope| {
             std::thread::Builder::new()
@@ -98,7 +115,7 @@ impl Engine {
         for fen in BENCH_POSITIONS {
             self.search.clear();
             self.set_position(fen, &[]);
-            nodes += self.go(GoParams { depth: Some(depth), ..Default::default() }).nodes;
+            nodes += self.search_position(GoParams { depth: Some(depth), ..Default::default() }).nodes;
         }
 
         self.search.print_info = print_info;
@@ -108,10 +125,16 @@ impl Engine {
 
     pub fn ponder_hit(&mut self) {}
 
+    /// Option names are case-insensitive (UCI).
     pub fn set_option(&mut self, name: &str, value: Option<String>) {
-        match name {
-            "Hash" => { /* resize TT */ }
-            "Threads" => { /* configure threads */ }
+        match name.to_ascii_lowercase().as_str() {
+            "ownbook" => {
+                if let Some(value) = value {
+                    self.own_book = value.eq_ignore_ascii_case("true");
+                }
+            }
+            "hash" => { /* resize TT */ }
+            "threads" => { /* configure threads */ }
             _ => {}
         }
     }

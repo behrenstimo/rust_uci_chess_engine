@@ -76,6 +76,7 @@ impl UciHandler {
                     name: concat!("NullpointerEngine ", env!("CARGO_PKG_VERSION")).into(),
                     author: "Timo Behrens".into(),
                 });
+                self.send(UciResponse::Option("name OwnBook type check default true"));
                 self.send(UciResponse::UciOk);
             }
             UciCommand::IsReady => self.send(UciResponse::ReadyOk),

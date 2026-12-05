@@ -1,5 +1,7 @@
 pub enum UciResponse {
     Id { name: String, author: String },
+    /// Option declaration after `uci`, e.g. `name OwnBook type check default true`.
+    Option(&'static str),
     UciOk,
     ReadyOk,
     BestMove { mv: String, ponder: Option<String> },
@@ -25,6 +27,7 @@ impl std::fmt::Display for UciResponse {
                 write!(f, "id author {author}")?;
                 Ok(())
             }
+            UciResponse::Option(option) => write!(f, "option {option}"),
             UciResponse::UciOk => write!(f, "uciok"),
             UciResponse::ReadyOk => write!(f, "readyok"),
             UciResponse::BestMove { mv, ponder } => {
