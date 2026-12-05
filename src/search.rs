@@ -16,6 +16,11 @@ const DELTA_MARGIN: i32 = 200;
 /// Null move pruning is used from this depth on.
 const NULL_MOVE_DEPTH: i32 = 3;
 
+/// Late move reductions: from this depth on, quiet moves after the first LMR_MIN_MOVES
+/// moves are searched with reduced depth.
+const LMR_MIN_DEPTH: i32 = 3;
+const LMR_MIN_MOVES: usize = 3;
+
 /// Aspiration windows are used from this depth on (the scores of shallow searches are unstable).
 const ASPIRATION_DEPTH: i32 = 4;
 /// Initial half width of the aspiration window around the previous score.
@@ -39,6 +44,8 @@ pub struct Search {
     move_stack: [Move; MAX_PLY as usize],
     /// `board.history.len()` at the root, to tell game history from the search path.
     root_history_len: usize,
+    /// Late move reduction by [depth][move number].
+    reductions: [[i32; 64]; 64],
 }
 
 impl Search {
@@ -56,6 +63,7 @@ impl Search {
             heuristics: SearchHeuristics::new(),
             move_stack: [Move::NULL; MAX_PLY as usize],
             root_history_len: 0,
+            reductions: reduction_table(),
         }
     }
 
@@ -177,7 +185,7 @@ impl Search {
             }
             self.move_stack[0] = mv;
             let state = board.make_move(mv);
-            let score = self.search_child(board, depth - 1, 1, alpha, beta, first);
+            let score = self.search_child(board, depth - 1, 1, alpha, beta, first, 0);
             board.unmake_move(mv, state);
 
             if self.aborted {
@@ -211,18 +219,22 @@ impl Search {
 
     /// Principal variation search: the first move is searched with the full window. The
     /// other moves only have to be proven worse than it (null window, cheap), and are
-    /// searched again with the full window if one turns out better.
+    /// searched again with the full window if one turns out better. A move searched with
+    /// `reduction` (LMR) that beats alpha is first searched again with the full depth.
     #[inline(always)]
-    fn search_child(&mut self, board: &mut Board, depth: i32, ply: i32, alpha: i32, beta: i32, first: bool) -> i32 {
+    #[allow(clippy::too_many_arguments)]
+    fn search_child(&mut self, board: &mut Board, depth: i32, ply: i32, alpha: i32, beta: i32, first: bool, reduction: i32) -> i32 {
         if first {
             return -self.search(board, depth, ply, -beta, -alpha);
         }
-        let score = -self.search(board, depth, ply, -alpha - 1, -alpha);
-        if score > alpha && score < beta && !self.aborted {
-            -self.search(board, depth, ply, -beta, -alpha)
-        } else {
-            score
+        let mut score = -self.search(board, depth - reduction, ply, -alpha - 1, -alpha);
+        if reduction > 0 && score > alpha && !self.aborted {
+            score = -self.search(board, depth, ply, -alpha - 1, -alpha);
         }
+        if score > alpha && score < beta && !self.aborted {
+            score = -self.search(board, depth, ply, -beta, -alpha);
+        }
+        score
     }
 
     fn search(&mut self, board: &mut Board, depth: i32, ply: i32, mut alpha: i32, beta: i32) -> i32 {
@@ -305,12 +317,29 @@ impl Search {
         let mut tried = [Move::NULL; MAX_MOVES];
         let mut quiet_count = 0;
         let mut capture_start = MAX_MOVES;
+        let mut searched = 0;
 
         while let Some(mv) = picker.next(&self.ctx, board, &self.heuristics) {
             self.move_stack[ply_index] = mv;
             let state = board.make_move(mv);
-            let score = self.search_child(board, depth - 1, ply + 1, alpha, beta, best_move.is_null());
+
+            // Late move reductions: with good move ordering, late quiet moves are rarely best.
+            let mut reduction = 0;
+            if depth >= LMR_MIN_DEPTH
+                && searched >= LMR_MIN_MOVES
+                && !in_check
+                && !mv.is_capture()
+                && !mv.is_promotion()
+                && !self::in_check(&self.ctx, board)
+            {
+                reduction = self.reductions[(depth as usize).min(63)][searched.min(63)] - pv_node as i32;
+                // The reduced search keeps at least one ply.
+                reduction = reduction.clamp(0, depth - 2);
+            }
+
+            let score = self.search_child(board, depth - 1, ply + 1, alpha, beta, searched == 0, reduction);
             board.unmake_move(mv, state);
+            searched += 1;
 
             if self.aborted {
                 return 0;
@@ -561,6 +590,17 @@ impl Search {
 fn in_check(ctx: &Ctx, board: &Board) -> bool {
     let king_sq = board.pieces[board.side_to_move][KING].trailing_zeros() as usize;
     is_attacked(ctx, board, king_sq, board.side_to_move ^ 1, board.occupied)
+}
+
+/// Late move reductions by [depth][move number]: 0.75 + ln(depth) * ln(move number) / 2.25.
+fn reduction_table() -> [[i32; 64]; 64] {
+    let mut table = [[0; 64]; 64];
+    for (depth, row) in table.iter_mut().enumerate().skip(1) {
+        for (moves, reduction) in row.iter_mut().enumerate().skip(1) {
+            *reduction = (0.75 + (depth as f64).ln() * (moves as f64).ln() / 2.25) as i32;
+        }
+    }
+    table
 }
 
 /// The side to move has a piece other than pawns and king.
