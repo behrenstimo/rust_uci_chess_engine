@@ -13,6 +13,9 @@ const CHECK_INTERVAL: u64 = 2048;
 /// Safety margin of delta pruning in the quiescence search.
 const DELTA_MARGIN: i32 = 200;
 
+/// Null move pruning is used from this depth on.
+const NULL_MOVE_DEPTH: i32 = 3;
+
 /// Aspiration windows are used from this depth on (the scores of shallow searches are unstable).
 const ASPIRATION_DEPTH: i32 = 4;
 /// Initial half width of the aspiration window around the previous score.
@@ -247,15 +250,44 @@ impl Search {
             return score;
         }
 
+        let ply_index = ply as usize;
+        let previous_move = self.move_stack[ply_index - 1];
+        let in_check = in_check(&self.ctx, board);
+
+        // Null move pruning: if passing the turn still holds beta in a reduced search,
+        // a real move will most likely do so too. Not in PV nodes, in check or after a null
+        // move, and not without pieces (zugzwang: in pawn endings passing would often help).
+        let pv_node = beta - alpha > 1;
+        if !pv_node
+            && !in_check
+            && depth >= NULL_MOVE_DEPTH
+            && !previous_move.is_null()
+            && beta.abs() < MATE - MAX_PLY
+            && has_pieces(board)
+            && Evaluation::evaluate(board) >= beta
+        {
+            let reduction = 3 + depth / 4;
+            self.move_stack[ply_index] = Move::NULL;
+            let state = board.make_null_move();
+            let score = -self.search(board, depth - 1 - reduction, ply + 1, -beta, -beta + 1);
+            board.unmake_null_move(state);
+
+            if self.aborted {
+                return 0;
+            }
+            if score >= beta {
+                // A mate found after passing is not proven for the real moves.
+                return if score >= MATE - MAX_PLY { beta } else { score };
+            }
+        }
+
         let mut moves = MoveList::default();
         generate_legal_moves(&self.ctx, board, &mut moves);
 
         if moves.len == 0 {
-            return if in_check(&self.ctx, board) { -MATE + ply } else { 0 };
+            return if in_check { -MATE + ply } else { 0 };
         }
 
-        let ply_index = ply as usize;
-        let previous_move = self.move_stack[ply_index - 1];
         let mut picker = MovePicker::new(
             board,
             &mut moves,
@@ -529,6 +561,13 @@ impl Search {
 fn in_check(ctx: &Ctx, board: &Board) -> bool {
     let king_sq = board.pieces[board.side_to_move][KING].trailing_zeros() as usize;
     is_attacked(ctx, board, king_sq, board.side_to_move ^ 1, board.occupied)
+}
+
+/// The side to move has a piece other than pawns and king.
+#[inline(always)]
+fn has_pieces(board: &Board) -> bool {
+    let pieces = &board.pieces[board.side_to_move];
+    pieces[KNIGHT] | pieces[BISHOP] | pieces[ROOK] | pieces[QUEEN] != 0
 }
 
 fn is_checkmate(ctx: &Ctx, board: &Board) -> bool {

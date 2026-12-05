@@ -394,6 +394,34 @@ impl Board {
         saved
     }
 
+    /// Passes the turn (null move pruning). The halfmove clock restarts, so repetition
+    /// detection does not look past the null move: earlier positions are not reachable.
+    pub fn make_null_move(&mut self) -> IrreversibleState {
+        self.history.push(self.hash);
+        let saved = IrreversibleState {
+            castling:       self.castling,
+            en_passant:     self.en_passant,
+            halfmove_clock: self.halfmove_clock,
+            hash:           self.hash,
+        };
+
+        self.hash ^= ZOBRIST.side;
+        if let Some(ep_sq) = self.en_passant.take() {
+            self.hash ^= ZOBRIST.ep_file[ep_sq as usize & 7];
+        }
+        self.halfmove_clock = 0;
+        self.side_to_move ^= 1;
+        saved
+    }
+
+    pub fn unmake_null_move(&mut self, saved: IrreversibleState) {
+        self.history.pop();
+        self.en_passant     = saved.en_passant;
+        self.halfmove_clock = saved.halfmove_clock;
+        self.hash           = saved.hash;
+        self.side_to_move ^= 1;
+    }
+
     pub fn unmake_move(&mut self, mv: Move, saved: IrreversibleState) {
         self.history.pop();
 

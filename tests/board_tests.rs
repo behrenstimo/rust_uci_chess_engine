@@ -363,3 +363,22 @@ fn search_repetition_needs_threefold_before_root() {
     // Third occurrence, root after it: draw by threefold repetition.
     assert!(board.is_search_repetition(board.history.len()));
 }
+
+#[test]
+fn null_move_passes_the_turn() {
+    let ctx = Ctx::init();
+    let mut board = Board::startpos();
+    // f7f5 leaves a capturable en passant square for the pawn on e5.
+    play(&ctx, &mut board, "e2e4 d7d5 e4e5 f7f5");
+    assert!(board.en_passant.is_some());
+    let before = board.clone();
+
+    let state = board.make_null_move();
+    assert_eq!(board.side_to_move, BLACK);
+    assert_eq!(board.en_passant, None);
+    assert_eq!(board.hash, board.calculate_hash());
+    assert!(!board.is_repetition());
+
+    board.unmake_null_move(state);
+    assert_eq!(board, before);
+}
