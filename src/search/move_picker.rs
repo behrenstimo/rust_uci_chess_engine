@@ -138,6 +138,8 @@ pub struct MovePicker<'a> {
     current: usize,
     /// Losing captures are collected in `moves[..bad_end]`, slots that were already returned.
     bad_end: usize,
+    /// Set by `skip_quiets`: no more quiet moves (killers and countermove included).
+    skip_quiets: bool,
 }
 
 impl<'a> MovePicker<'a> {
@@ -165,11 +167,23 @@ impl<'a> MovePicker<'a> {
             noisy_end: 0,
             current: 0,
             bad_end: 0,
+            skip_quiets: false,
         }
+    }
+
+    /// Only the remaining captures are returned from now on (pruning of quiet moves).
+    pub fn skip_quiets(&mut self) {
+        self.skip_quiets = true;
     }
 
     pub fn next(&mut self, ctx: &Ctx, board: &Board, heuristics: &SearchHeuristics) -> Option<Move> {
         loop {
+            if self.skip_quiets
+                && matches!(self.stage, Stage::Killer1 | Stage::Killer2 | Stage::Countermove | Stage::ScoreQuiets | Stage::Quiets)
+            {
+                self.current = 0;
+                self.stage = Stage::BadCaptures;
+            }
             match self.stage {
                 Stage::TtMove => {
                     self.stage = Stage::ScoreCaptures;

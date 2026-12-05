@@ -13,6 +13,13 @@ const CHECK_INTERVAL: u64 = 2048;
 /// Safety margin of delta pruning in the quiescence search.
 const DELTA_MARGIN: i32 = 200;
 
+/// Reverse futility pruning up to this depth, with this margin per ply.
+const RFP_DEPTH: i32 = 6;
+const RFP_MARGIN: i32 = 80;
+
+/// Late move pruning up to this depth: quiet moves after 3 + depth^2 moves are skipped.
+const LMP_DEPTH: i32 = 4;
+
 /// Null move pruning is used from this depth on.
 const NULL_MOVE_DEPTH: i32 = 3;
 
@@ -265,18 +272,30 @@ impl Search {
         let ply_index = ply as usize;
         let previous_move = self.move_stack[ply_index - 1];
         let in_check = in_check(&self.ctx, board);
+        let pv_node = beta - alpha > 1;
+        let static_eval = if in_check { -INF } else { Evaluation::evaluate(board) };
+
+        // Reverse futility pruning: close to the leaves, a position far above beta will
+        // stay above it. Not in PV nodes, in check or when mate scores are at stake.
+        if !pv_node
+            && !in_check
+            && depth <= RFP_DEPTH
+            && beta.abs() < MATE - MAX_PLY
+            && static_eval - RFP_MARGIN * depth >= beta
+        {
+            return static_eval;
+        }
 
         // Null move pruning: if passing the turn still holds beta in a reduced search,
         // a real move will most likely do so too. Not in PV nodes, in check or after a null
         // move, and not without pieces (zugzwang: in pawn endings passing would often help).
-        let pv_node = beta - alpha > 1;
         if !pv_node
             && !in_check
             && depth >= NULL_MOVE_DEPTH
             && !previous_move.is_null()
             && beta.abs() < MATE - MAX_PLY
             && has_pieces(board)
-            && Evaluation::evaluate(board) >= beta
+            && static_eval >= beta
         {
             let reduction = 3 + depth / 4;
             self.move_stack[ply_index] = Move::NULL;
@@ -320,6 +339,18 @@ impl Search {
         let mut searched = 0;
 
         while let Some(mv) = picker.next(&self.ctx, board, &self.heuristics) {
+            let quiet = !mv.is_capture() && !mv.is_promotion();
+
+            // Pruning of quiet moves close to the leaves, once a move was searched that is
+            // not getting mated. Not in PV nodes or in check.
+            if quiet && !pv_node && !in_check && searched > 0 && best_score > -MATE + MAX_PLY {
+                // Late move pruning: with good ordering, late quiet moves are rarely better.
+                if depth <= LMP_DEPTH && searched >= (3 + depth * depth) as usize {
+                    picker.skip_quiets();
+                    continue;
+                }
+            }
+
             self.move_stack[ply_index] = mv;
             let state = board.make_move(mv);
 
