@@ -5,12 +5,18 @@ use crate::board::Board;
 use crate::book::OpeningBook;
 use crate::movegen::generate_legal_moves;
 use crate::movegen::moves::MoveList;
-use crate::search::Search;
+use crate::search::{Search, TranspositionTable};
 use crate::uci::GoParams;
 
 pub struct Engine {
     board: Board,
+    /// Main search thread: owns the time management and reports the result.
     search: Search,
+    /// Lazy SMP helper threads (UCI option Threads - 1). They search the same position
+    /// and share the TT with the main thread, which makes it find more cutoffs.
+    helpers: Vec<Search>,
+    /// Ends the helpers once the main thread is done.
+    helper_stop: Arc<AtomicBool>,
     book: OpeningBook,
     /// UCI option `OwnBook`: play moves from the built-in opening book.
     own_book: bool,
@@ -40,6 +46,10 @@ pub const BENCH_DEPTH: u32 = 6;
 
 const SEARCH_STACK_SIZE: usize = 64 * 1024 * 1024;
 
+/// Limits of the UCI options Hash (MB) and Threads.
+pub const MAX_HASH_MB: usize = 65536;
+pub const MAX_THREADS: usize = 256;
+
 pub struct BenchResult {
     pub nodes: u64,
     pub millis: u64,
@@ -52,6 +62,8 @@ impl Engine {
             board: Board::startpos(),
             book: OpeningBook::new(&search.ctx),
             search,
+            helpers: Vec::new(),
+            helper_stop: Arc::new(AtomicBool::new(false)),
             own_book: true,
         }
     }
@@ -59,6 +71,9 @@ impl Engine {
     pub fn new_game(&mut self) {
         self.board = Board::startpos();
         self.search.clear();
+        for helper in &mut self.helpers {
+            helper.clear();
+        }
     }
 
     pub fn set_position(&mut self, fen: &str, moves: &[String]) {
@@ -77,22 +92,37 @@ impl Engine {
                 return SearchResult { best_move: mv.to_uci(), ponder_move: None, score: 0, nodes: 0 };
             }
         }
-        self.search_position(params)
+        self.search_position(params, true)
     }
 
-    /// Searches on a separate thread: the recursion (up to MAX_PLY plies with a
+    /// Searches on separate threads: the recursion (up to MAX_PLY plies with a
     /// MovePicker per node) needs more stack than the 1 MB main thread on Windows has.
-    fn search_position(&mut self, params: GoParams) -> SearchResult {
-        let (search, board) = (&mut self.search, &mut self.board);
-        std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .name("search".into())
-                .stack_size(SEARCH_STACK_SIZE)
-                .spawn_scoped(scope, move || search.find_best_move(board, &params))
-                .expect("failed to start the search thread")
-                .join()
-                .expect("search thread panicked")
-        })
+    /// The helpers (if `parallel`) search without limits until the main thread is done.
+    fn search_position(&mut self, params: GoParams, parallel: bool) -> SearchResult {
+        let helpers: &mut [Search] = if parallel { &mut self.helpers } else { &mut [] };
+        let (search, board, helper_stop) = (&mut self.search, &mut self.board, &self.helper_stop);
+        helper_stop.store(false, Ordering::Relaxed);
+        search.reset_helper_nodes();
+        let helper_params = GoParams { depth: params.depth, ..Default::default() };
+
+        let mut result = std::thread::scope(|scope| {
+            for (index, helper) in helpers.iter_mut().enumerate() {
+                let mut board = board.clone();
+                let params = helper_params.clone();
+                spawn_search(scope, format!("helper {}", index + 1), move || {
+                    helper.find_best_move(&mut board, &params);
+                });
+            }
+
+            let result = spawn_search(scope, "search".into(), move || search.find_best_move(board, &params)).join();
+            // Also after a panic, or the scope would wait for the helpers forever.
+            helper_stop.store(true, Ordering::Relaxed);
+            result.expect("search thread panicked")
+            // The scope waits for the helpers.
+        });
+
+        result.nodes += helpers.iter().map(Search::nodes).sum::<u64>();
+        result
     }
 
     pub fn stop(&mut self) {
@@ -115,7 +145,7 @@ impl Engine {
         for fen in BENCH_POSITIONS {
             self.search.clear();
             self.set_position(fen, &[]);
-            nodes += self.search_position(GoParams { depth: Some(depth), ..Default::default() }).nodes;
+            nodes += self.search_position(GoParams { depth: Some(depth), ..Default::default() }, false).nodes;
         }
 
         self.search.print_info = print_info;
@@ -133,8 +163,24 @@ impl Engine {
                     self.own_book = value.eq_ignore_ascii_case("true");
                 }
             }
-            "hash" => { /* resize TT */ }
-            "threads" => { /* configure threads */ }
+            "hash" => {
+                if let Some(mb) = parse_number(value) {
+                    let table = Arc::new(TranspositionTable::with_mb(mb.clamp(1, MAX_HASH_MB)));
+                    self.search.set_transposition_table(Arc::clone(&table));
+                    for helper in &mut self.helpers {
+                        helper.set_transposition_table(Arc::clone(&table));
+                    }
+                }
+            }
+            "threads" => {
+                if let Some(threads) = parse_number(value) {
+                    let helpers = threads.clamp(1, MAX_THREADS) - 1;
+                    self.helpers.truncate(helpers);
+                    while self.helpers.len() < helpers {
+                        self.helpers.push(Search::helper(&self.search, Arc::clone(&self.helper_stop)));
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -146,4 +192,20 @@ impl Engine {
     pub fn get_legal_moves(&mut self, moves: &mut MoveList) {
         generate_legal_moves(&self.search.ctx, &self.board, moves);
     }
+}
+
+fn parse_number(value: Option<String>) -> Option<usize> {
+    value?.trim().parse().ok()
+}
+
+fn spawn_search<'scope, T: Send + 'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    name: String,
+    f: impl FnOnce() -> T + Send + 'scope,
+) -> std::thread::ScopedJoinHandle<'scope, T> {
+    std::thread::Builder::new()
+        .name(name)
+        .stack_size(SEARCH_STACK_SIZE)
+        .spawn_scoped(scope, f)
+        .expect("failed to start a search thread")
 }

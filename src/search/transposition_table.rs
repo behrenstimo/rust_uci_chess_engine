@@ -1,12 +1,22 @@
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+
 use crate::{constants::*, movegen::moves::Move};
 
-/// 16 bytes: two entries share one 32-byte bucket.
+/// One packed entry. `data` holds move (bits 0-31), score (32-47), depth (48-55)
+/// and generation/bound (56-63). The key is stored xor'ed with the data, so an entry
+/// torn by two threads writing at once fails the key check instead of being trusted
+/// (lockless hashing).
+struct TTEntry {
+    key_xor_data: AtomicU64,
+    data: AtomicU64,
+}
+
 #[derive(Copy, Clone)]
-pub struct TTEntry {
-    pub key: u64,
-    pub best_move: Move,
-    pub score: i16,
-    pub depth: i8,
+struct EntryData {
+    key: u64,
+    best_move: Move,
+    score: i16,
+    depth: i8,
     /// Bits 0-1: bound, bits 2-7: search generation.
     gen_bound: u8,
 }
@@ -15,6 +25,15 @@ pub struct TTEntry {
 pub struct TTProbe {
     pub cutoff: Option<i32>,
     pub best_move: Move,
+    /// The stored result, if the position was found (score adjusted to the ply).
+    pub hit: Option<TTHit>,
+}
+
+#[derive(Copy, Clone)]
+pub struct TTHit {
+    pub score: i32,
+    pub bound: Bound,
+    pub depth: i32,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -26,19 +45,20 @@ pub enum Bound {
 
 /// Slot 0 keeps the deepest entry (of the current search), slot 1 is always replaced.
 /// One bucket = one memory access per probe.
-#[derive(Copy, Clone)]
 #[repr(align(32))]
 struct Bucket {
     entries: [TTEntry; 2],
 }
 
+/// Shared by all search threads; every method takes `&self`.
 pub struct TranspositionTable {
     buckets: Vec<Bucket>,
-    generation: u8,
+    generation: AtomicU8,
 }
 
 const GENERATION_STEP: u8 = 1 << 2;
 const BOUND_MASK: u8 = 0b11;
+const EMPTY_DATA: u64 = (i8::MIN as u8 as u64) << 48;
 
 impl TranspositionTable {
     /// `size` is the number of entries; it is rounded down to a power of two.
@@ -46,20 +66,30 @@ impl TranspositionTable {
         let buckets = (size / 2).max(1);
         let buckets = 1usize << (usize::BITS - 1 - buckets.leading_zeros());
         Self {
-            buckets: vec![Bucket { entries: [TTEntry::default(); 2] }; buckets],
-            generation: 0,
+            buckets: (0..buckets).map(|_| Bucket::empty()).collect(),
+            generation: AtomicU8::new(0),
         }
     }
 
-    /// Removes all entries (ucinewgame, bench).
-    pub fn clear(&mut self) {
-        self.buckets.fill(Bucket { entries: [TTEntry::default(); 2] });
-        self.generation = 0;
+    /// Creates a table of about `mb` megabytes.
+    pub fn with_mb(mb: usize) -> Self {
+        Self::new(mb.max(1) * 1024 * 1024 / std::mem::size_of::<TTEntry>())
+    }
+
+    /// Removes all entries (ucinewgame, bench). Must not run during a search.
+    pub fn clear(&self) {
+        for bucket in &self.buckets {
+            for entry in &bucket.entries {
+                entry.write(EMPTY_DATA, 0);
+            }
+        }
+        self.generation.store(0, Ordering::Relaxed);
     }
 
     /// Call once per `go`: entries of older searches become preferred victims.
-    pub fn new_search(&mut self) {
-        self.generation = self.generation.wrapping_add(GENERATION_STEP);
+    pub fn new_search(&self) {
+        let generation = self.generation.load(Ordering::Relaxed);
+        self.generation.store(generation.wrapping_add(GENERATION_STEP), Ordering::Relaxed);
     }
 
     /// Starts loading the bucket of `hash` into the cache, so a later probe does not wait for memory.
@@ -80,7 +110,7 @@ impl TranspositionTable {
 
     #[inline(always)]
     pub fn store(
-        &mut self,
+        &self,
         key: u64,
         depth: i32,
         score: i32,
@@ -88,10 +118,9 @@ impl TranspositionTable {
         best_move: Move,
         ply: i32,
     ) {
-        let generation = self.generation;
-        let index = self.index(key);
-        let bucket = &mut self.buckets[index];
-        let deep = bucket.entries[0];
+        let generation = self.generation.load(Ordering::Relaxed);
+        let bucket = &self.buckets[self.index(key)];
+        let deep = bucket.entries[0].read();
 
         let slot = if deep.key == key {
             // Same position: keep a deeper result of the current search in slot 0.
@@ -102,38 +131,43 @@ impl TranspositionTable {
             1
         };
 
-        let old = bucket.entries[slot];
+        let old = if slot == 0 { deep } else { bucket.entries[1].read() };
         // A store without a move (e.g. quiescence) must not erase a known best move.
         let best_move = if best_move.is_null() && old.key == key { old.best_move } else { best_move };
 
-        bucket.entries[slot] = TTEntry {
+        let entry = EntryData {
             key,
             best_move,
             score: score_to_tt(score, ply) as i16,
             depth: depth.clamp(i8::MIN as i32, i8::MAX as i32) as i8,
             gen_bound: generation | bound as u8,
         };
+        bucket.entries[slot].write(entry.pack(), key);
     }
 
     #[inline(always)]
     pub fn probe(&self, key: u64, depth: i32, ply: i32, alpha: i32, beta: i32) -> TTProbe {
         let bucket = &self.buckets[self.index(key)];
 
-        let entry = if bucket.entries[0].key == key {
-            bucket.entries[0]
-        } else if bucket.entries[1].key == key {
-            bucket.entries[1]
+        let first = bucket.entries[0].read();
+        let entry = if first.key == key {
+            first
         } else {
-            return TTProbe { cutoff: None, best_move: Move::NULL };
+            let second = bucket.entries[1].read();
+            if second.key == key {
+                second
+            } else {
+                return TTProbe { cutoff: None, best_move: Move::NULL, hit: None };
+            }
         };
 
         let best_move = entry.best_move;
+        let score = score_from_tt(entry.score as i32, ply);
+        let hit = Some(TTHit { score, bound: entry.bound(), depth: entry.depth as i32 });
 
         if (entry.depth as i32) < depth {
-            return TTProbe { cutoff: None, best_move };
+            return TTProbe { cutoff: None, best_move, hit };
         }
-
-        let score = score_from_tt(entry.score as i32, ply);
 
         let usable = match entry.bound() {
             Bound::Exact => Some(score),
@@ -142,11 +176,52 @@ impl TranspositionTable {
             _ => None,
         };
 
-        TTProbe { cutoff: usable, best_move }
+        TTProbe { cutoff: usable, best_move, hit }
+    }
+}
+
+impl Bucket {
+    fn empty() -> Self {
+        let entry = || TTEntry { key_xor_data: AtomicU64::new(EMPTY_DATA), data: AtomicU64::new(EMPTY_DATA) };
+        Self { entries: [entry(), entry()] }
     }
 }
 
 impl TTEntry {
+    #[inline(always)]
+    fn read(&self) -> EntryData {
+        let data = self.data.load(Ordering::Relaxed);
+        let key = self.key_xor_data.load(Ordering::Relaxed) ^ data;
+        EntryData::unpack(key, data)
+    }
+
+    #[inline(always)]
+    fn write(&self, data: u64, key: u64) {
+        self.key_xor_data.store(key ^ data, Ordering::Relaxed);
+        self.data.store(data, Ordering::Relaxed);
+    }
+}
+
+impl EntryData {
+    #[inline(always)]
+    fn pack(&self) -> u64 {
+        self.best_move.0 as u64
+            | (self.score as u16 as u64) << 32
+            | (self.depth as u8 as u64) << 48
+            | (self.gen_bound as u64) << 56
+    }
+
+    #[inline(always)]
+    fn unpack(key: u64, data: u64) -> Self {
+        Self {
+            key,
+            best_move: Move(data as u32),
+            score: (data >> 32) as u16 as i16,
+            depth: (data >> 48) as u8 as i8,
+            gen_bound: (data >> 56) as u8,
+        }
+    }
+
     #[inline(always)]
     fn generation(&self) -> u8 {
         self.gen_bound & !BOUND_MASK
@@ -179,17 +254,5 @@ fn score_from_tt(score: i32, ply: i32) -> i32 {
         score + ply
     } else {
         score
-    }
-}
-
-impl Default for TTEntry {
-    fn default() -> Self {
-        Self {
-            key: 0,
-            best_move: Move::NULL,
-            score: 0,
-            depth: i8::MIN,
-            gen_bound: Bound::Exact as u8,
-        }
     }
 }

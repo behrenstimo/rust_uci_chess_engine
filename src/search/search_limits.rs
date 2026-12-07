@@ -47,10 +47,11 @@ impl SearchLimits {
                 let optimum = Self::calculate_time(tc);
                 // Never use more than half of the remaining time on one move.
                 let maximum = (tc.remaining / 2).saturating_sub(MOVE_OVERHEAD).max(1);
-                let hard = (optimum * 2).min(maximum).max(1);
-                // An iteration usually takes longer than all previous ones together,
-                // so one started after half the optimum would rarely finish in time.
-                let soft = (optimum / 2).min(hard);
+                let hard = (optimum * 3).min(maximum).max(1);
+                // An iteration usually takes longer than all previous ones together, so a
+                // new one is only started before 60% of the optimum. The search scales this
+                // by how stable the best move and the score are (see Search::find_best_move).
+                let soft = (optimum * 3 / 5).min(hard);
                 (Some(hard), Some(soft))
             }
             (None, None) => (None, None),
@@ -106,11 +107,11 @@ mod tests {
     fn clock_time_is_split_into_soft_and_hard_limit() {
         // 60 s / 30 moves = 2000 ms optimum.
         let l = limits(GoParams { wtime: Some(60_000), btime: Some(1), ..Default::default() });
-        assert_eq!((l.soft_time, l.movetime), (Some(1_000), Some(4_000)));
+        assert_eq!((l.soft_time, l.movetime), (Some(1_200), Some(6_000)));
 
         // Black's clock is used for Black.
         let l = SearchLimits::init(&GoParams { wtime: Some(1), btime: Some(60_000), ..Default::default() }, BLACK);
-        assert_eq!(l.movetime, Some(4_000));
+        assert_eq!(l.movetime, Some(6_000));
     }
 
     #[test]

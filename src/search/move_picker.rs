@@ -49,6 +49,17 @@ impl SearchHeuristics {
         })
     }
 
+    /// History plus continuation history of a quiet move (how often it caused cutoffs).
+    #[inline(always)]
+    pub fn quiet_score(&self, board: &Board, mv: Move, previous: Option<(usize, usize)>) -> i32 {
+        let side = board.side_to_move;
+        let piece = mailbox_piece(board.mailbox[mv.from()]);
+        let continuation = previous.map_or(0, |(prev_piece, prev_to)| {
+            self.continuation[continuation_index(prev_piece, prev_to, side, piece, mv.to())] as i32
+        });
+        self.history[side][piece][mv.to()] + continuation
+    }
+
     /// A quiet move caused a beta cutoff: reward it, punish the quiet moves tried before it.
     pub fn update_quiet(&mut self, board: &Board, ply: usize, depth: i32, best: Move, tried: &[Move], previous_move: Move) {
         let side = board.side_to_move;
@@ -246,14 +257,8 @@ impl<'a> MovePicker<'a> {
                     }
                 }
                 Stage::ScoreQuiets => {
-                    let side = board.side_to_move;
                     for i in self.noisy_end..self.moves.len {
-                        let mv = self.moves.moves[i];
-                        let piece = mailbox_piece(board.mailbox[mv.from()]);
-                        let continuation = self.previous.map_or(0, |(prev_piece, prev_to)| {
-                            heuristics.continuation[continuation_index(prev_piece, prev_to, side, piece, mv.to())] as i32
-                        });
-                        self.scores[i] = heuristics.history[side][piece][mv.to()] + continuation;
+                        self.scores[i] = heuristics.quiet_score(board, self.moves.moves[i], self.previous);
                     }
                     self.current = self.noisy_end;
                     self.stage = Stage::Quiets;
@@ -327,11 +332,9 @@ pub(crate) fn loses_material(ctx: &Ctx, board: &Board, mv: Move) -> bool {
     attacker != KING && PIECE_VALUE[attacker] > PIECE_VALUE[mv.captured()] && see(ctx, board, mv) < 0
 }
 
-/// Static exchange evaluation: material balance of the capture sequence on `mv.to()`.
+/// Static exchange evaluation: material balance of the capture sequence on `mv.to()`
+/// (for a quiet move: what the opponent wins by capturing the moved piece).
 pub(crate) fn see(ctx: &Ctx, board: &Board, mv: Move) -> i32 {
-    if !mv.is_capture() {
-        return 0;
-    }
     let us = board.side_to_move;
     let them = us ^ 1;
     let to = mv.to();
@@ -358,8 +361,9 @@ pub(crate) fn see(ctx: &Ctx, board: &Board, mv: Move) -> i32 {
     } else {
         mv.captured()
     };
+    let captured_value = if mv.is_capture() { PIECE_VALUE[captured_piece] } else { 0 };
     let mut gain = [0i32; 32];
-    gain[0] = PIECE_VALUE[captured_piece]
+    gain[0] = captured_value
         + if mv.is_promotion() {
             PIECE_VALUE[placed_piece] - PIECE_VALUE[PAWN]
         } else {
@@ -367,10 +371,12 @@ pub(crate) fn see(ctx: &Ctx, board: &Board, mv: Move) -> i32 {
         };
 
     pieces[us][moving_piece] &= !(1u64 << from);
-    pieces[them][captured_piece] &= !(1u64 << captured_square);
+    if mv.is_capture() {
+        pieces[them][captured_piece] &= !(1u64 << captured_square);
+        occupied &= !(1u64 << captured_square);
+    }
     pieces[us][placed_piece] |= 1u64 << to;
     occupied &= !(1u64 << from);
-    occupied &= !(1u64 << captured_square);
     occupied |= 1u64 << to;
 
     let mut side = them;
@@ -600,7 +606,8 @@ mod tests {
         assert_eq!(see_of(&ctx, "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", "e5d6"), 100);
         // Capture-promotion: wins rook + (queen - pawn).
         assert_eq!(see_of(&ctx, "1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1", "a7b8q"), 500 + 900 - 100);
-        // Quiet move.
+        // Quiet move to a safe square, and next to a pawn that takes the rook.
         assert_eq!(see_of(&ctx, "4k3/8/8/8/8/8/8/3RK3 w - - 0 1", "d1d5"), 0);
+        assert_eq!(see_of(&ctx, "4k3/8/4p3/8/8/8/8/3RK3 w - - 0 1", "d1d5"), -500);
     }
 }

@@ -150,3 +150,82 @@ fn pawn_table_gives_the_same_evaluation() {
         }
     }
 }
+
+#[test]
+fn threats_are_recognized() {
+    // The pawn e4 attacks the knight d5, which nothing defends.
+    let t = Evaluation::trace(&CTX, &Board::from_fen("4k3/8/8/3n4/4P3/8/8/4K3 w - - 0 1")).trace;
+    assert_eq!(t.threat_by_pawn, [0, 1, 0, 0, 0, 0]);
+    assert_eq!(t.hanging_piece, 1);
+
+    // The knight f5 attacks the rook d6 and the bishop e7 (defended by the king).
+    let t = Evaluation::trace(&CTX, &Board::from_fen("4k3/4b3/3r4/5N2/8/8/8/4K3 w - - 0 1")).trace;
+    assert_eq!(t.threat_by_minor, [0, 0, 1, 1, 0, 0]);
+
+    // The queen d1 can check the king e8 safely from e2, h5 and a4; d8 is covered by the king.
+    let t = Evaluation::trace(&CTX, &Board::from_fen("4k3/8/8/8/8/8/8/3QK3 w - - 0 1")).trace;
+    assert_eq!(t.safe_check, [0, 0, 0, 0, 3, 0]);
+}
+
+#[test]
+fn blocked_passed_pawn_is_recognized() {
+    let t = Evaluation::trace(&CTX, &Board::from_fen("4k3/8/4n3/4P3/8/8/8/4K3 w - - 0 1")).trace;
+    assert_eq!(t.passed_blocked[4], 1);
+}
+
+#[test]
+fn outposts_are_recognized() {
+    // The knight d5 is protected by e4 and no black pawn can attack it.
+    let t = Evaluation::trace(&CTX, &Board::from_fen("4k3/8/8/3N4/4P3/8/8/4K3 w - - 0 1")).trace;
+    assert_eq!(t.knight_outpost, 1);
+    // c7-c6 would drive it away.
+    let t = Evaluation::trace(&CTX, &Board::from_fen("4k3/2p5/8/3N4/4P3/8/8/4K3 w - - 0 1")).trace;
+    assert_eq!(t.knight_outpost, 0);
+    // The same for Black: knight d4 protected by e5.
+    let t = Evaluation::trace(&CTX, &Board::from_fen("4k3/8/8/4p3/3n4/8/8/4K3 b - - 0 1")).trace;
+    assert_eq!(t.knight_outpost, -1);
+}
+
+#[test]
+fn piece_placement_terms_are_recognized() {
+    let t = Evaluation::trace(&CTX, &Board::from_fen("4k3/8/8/8/8/4P3/4N3/4K3 w - - 0 1")).trace;
+    assert_eq!(t.minor_behind_pawn, 1);
+
+    // The dark-squared bishop c1 with pawns on a2 (light) and b2 (dark).
+    let t = Evaluation::trace(&CTX, &Board::from_fen("4k3/8/8/8/8/8/PP6/2B1K3 w - - 0 1")).trace;
+    assert_eq!(t.bishop_pawns, 1);
+
+    let t = Evaluation::trace(&CTX, &Board::from_fen("4k3/R7/8/8/8/8/8/4K3 w - - 0 1")).trace;
+    assert_eq!(t.rook_on_seventh, 1);
+    let t = Evaluation::trace(&CTX, &Board::from_fen("8/R7/4k3/8/8/8/8/4K3 w - - 0 1")).trace;
+    assert_eq!(t.rook_on_seventh, 0);
+}
+
+#[test]
+fn backward_pawn_is_recognized() {
+    // d3 has no pawn beside or behind it on c/e, and c5 controls d4. e4 is supported by d3.
+    let t = Evaluation::trace(&CTX, &Board::from_fen("4k3/8/8/2p5/4P3/3P4/8/4K3 w - - 0 1")).trace;
+    assert_eq!(t.backward_pawn, 1);
+    // Without c5, d3-d4 is possible.
+    let t = Evaluation::trace(&CTX, &Board::from_fen("4k3/8/8/8/4P3/3P4/8/4K3 w - - 0 1")).trace;
+    assert_eq!(t.backward_pawn, 0);
+}
+
+#[test]
+fn pawn_push_threat_is_recognized() {
+    // e2-e3 would attack the knight d4.
+    let t = Evaluation::trace(&CTX, &Board::from_fen("4k3/8/8/8/3n4/8/4P3/4K3 w - - 0 1")).trace;
+    assert_eq!(t.threat_by_pawn_push, 1);
+    // e3 is covered by the bishop and not defended.
+    let t = Evaluation::trace(&CTX, &Board::from_fen("4k3/8/7b/8/3n4/8/4P3/7K w - - 0 1")).trace;
+    assert_eq!(t.threat_by_pawn_push, 0);
+}
+
+#[test]
+fn free_passed_pawn_is_recognized() {
+    let t = Evaluation::trace(&CTX, &Board::from_fen("4k3/8/8/4P3/8/8/8/4K3 w - - 0 1")).trace;
+    assert_eq!(t.passed_free[4], 1);
+    // e6 is covered by the king.
+    let t = Evaluation::trace(&CTX, &Board::from_fen("8/4k3/8/4P3/8/8/8/4K3 w - - 0 1")).trace;
+    assert_eq!(t.passed_free[4], 0);
+}

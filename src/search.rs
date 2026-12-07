@@ -3,9 +3,14 @@ mod transposition_table;
 mod move_picker;
 mod search_limits;
 
-use std::{cmp::max, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+pub use transposition_table::TranspositionTable;
 
-use crate::{board::{Board, mailbox_piece}, constants::*, context::Ctx, engine::SearchResult, evaluation::{Evaluation, PawnTable}, movegen::{moves::{Move, MoveList}, *}, search::{move_picker::{loses_material, MovePicker, SearchHeuristics}, search_limits::SearchLimits, transposition_table::{Bound, TranspositionTable}}, uci::{GoParams, InfoLine, UciResponse}};
+use std::{cmp::max, sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, Instant}};
+
+use crate::{board::{Board, mailbox_piece}, constants::*, context::Ctx, engine::SearchResult, evaluation::{Evaluation, PawnTable}, movegen::{moves::{Move, MoveList}, *}, search::{move_picker::{loses_material, see, MovePicker, SearchHeuristics}, search_limits::SearchLimits, transposition_table::Bound}, uci::{GoParams, InfoLine, UciResponse}};
+
+/// Default size of the transposition table (UCI option Hash).
+pub const DEFAULT_HASH_MB: usize = 32;
 
 /// Time, node and stop limits are checked every this many nodes (power of two).
 const CHECK_INTERVAL: u64 = 2048;
@@ -27,15 +32,37 @@ const NULL_MOVE_DEPTH: i32 = 3;
 /// moves are searched with reduced depth.
 const LMR_MIN_DEPTH: i32 = 3;
 const LMR_MIN_MOVES: usize = 3;
+/// History score per ply of less reduction.
+const LMR_HISTORY_DIVISOR: i32 = 8192;
 
 /// Aspiration windows are used from this depth on (the scores of shallow searches are unstable).
 const ASPIRATION_DEPTH: i32 = 4;
 /// Initial half width of the aspiration window around the previous score.
 const ASPIRATION_WINDOW: i32 = 50;
 
+/// SEE pruning up to this depth: moves losing more than margin * depth are skipped.
+const SEE_PRUNE_DEPTH: i32 = 6;
+const SEE_QUIET_MARGIN: i32 = 60;
+const SEE_CAPTURE_MARGIN: i32 = 100;
+
+/// Singular extensions from this depth on, if the TT entry is at most 3 plies shallower.
+const SINGULAR_DEPTH: i32 = 6;
+
+/// Internal iterative reduction from this depth on.
+const IIR_DEPTH: i32 = 4;
+
+/// Static evaluation of a node in check (there is none).
+const NO_EVAL: i32 = i32::MIN;
+
 pub struct Search {
     pub ctx: Ctx,
-    transposition_table: TranspositionTable,
+    /// Shared by all threads of a Lazy SMP search.
+    transposition_table: Arc<TranspositionTable>,
+    /// Helper thread of Lazy SMP: searches silently and leaves new_search/clear of the
+    /// shared TT to the main thread.
+    helper: bool,
+    /// Nodes of the helper threads, published every CHECK_INTERVAL nodes (for info lines).
+    helper_nodes: Arc<AtomicU64>,
     pawn_table: PawnTable,
     search_limits: SearchLimits,
     /// Set from outside (UCI "stop"/"quit") to end the search as soon as possible.
@@ -50,6 +77,12 @@ pub struct Search {
     heuristics: SearchHeuristics,
     /// Move played at each ply of the current line (for countermove/continuation history).
     move_stack: [Move; MAX_PLY as usize],
+    /// Static evaluation at each ply of the current line (NO_EVAL in check).
+    eval_stack: [i32; MAX_PLY as usize],
+    /// Move left out at each ply (singular extension verification search).
+    excluded: [Move; MAX_PLY as usize],
+    /// Depth of the running iteration.
+    root_depth: i32,
     /// `board.history.len()` at the root, to tell game history from the search path.
     root_history_len: usize,
     /// Late move reduction by [depth][move number].
@@ -61,7 +94,9 @@ impl Search {
     pub fn init() -> Self {
         Self {
             ctx: Ctx::init(),
-            transposition_table: TranspositionTable::new(2 << 20),
+            transposition_table: Arc::new(TranspositionTable::with_mb(DEFAULT_HASH_MB)),
+            helper: false,
+            helper_nodes: Arc::new(AtomicU64::new(0)),
             pawn_table: PawnTable::new(),
             search_limits: SearchLimits::empty(),
             stop: Arc::new(AtomicBool::new(false)),
@@ -71,14 +106,50 @@ impl Search {
             print_info: true,
             heuristics: SearchHeuristics::new(),
             move_stack: [Move::NULL; MAX_PLY as usize],
+            eval_stack: [NO_EVAL; MAX_PLY as usize],
+            excluded: [Move::NULL; MAX_PLY as usize],
+            root_depth: 0,
             root_history_len: 0,
             reductions: reduction_table(),
         }
     }
 
+    /// A Lazy SMP helper thread of `main`: it shares the TT and the helper node counter,
+    /// and stops when `stop` is set.
+    pub fn helper(main: &Search, stop: Arc<AtomicBool>) -> Self {
+        let mut search = Self::init();
+        search.transposition_table = Arc::clone(&main.transposition_table);
+        search.helper_nodes = Arc::clone(&main.helper_nodes);
+        search.stop = stop;
+        search.helper = true;
+        search.print_info = false;
+        search
+    }
+
+    pub fn transposition_table(&self) -> Arc<TranspositionTable> {
+        Arc::clone(&self.transposition_table)
+    }
+
+    pub fn set_transposition_table(&mut self, table: Arc<TranspositionTable>) {
+        self.transposition_table = table;
+    }
+
+    /// Nodes searched by the last `find_best_move` of this thread.
+    pub fn nodes(&self) -> u64 {
+        self.nodes
+    }
+
+    /// Call on the main thread before a search with helpers.
+    pub fn reset_helper_nodes(&self) {
+        self.helper_nodes.store(0, Ordering::Relaxed);
+    }
+
     /// Forgets everything learned in earlier searches (ucinewgame, bench).
+    /// The shared TT is cleared by the main thread only.
     pub fn clear(&mut self) {
-        self.transposition_table.clear();
+        if !self.helper {
+            self.transposition_table.clear();
+        }
         self.heuristics = SearchHeuristics::new();
     }
 
@@ -87,7 +158,9 @@ impl Search {
         self.nodes = 0;
         self.aborted = false;
         self.search_limits = SearchLimits::init(params, board.side_to_move);
-        self.transposition_table.new_search();
+        if !self.helper {
+            self.transposition_table.new_search();
+        }
         self.heuristics.clear_killers();
         self.root_history_len = board.history.len();
 
@@ -97,9 +170,12 @@ impl Search {
         // Iterative deepening: each iteration leaves its best moves in the TT,
         // which the next, deeper iteration searches first.
         let mut result: Option<SearchResult> = None;
+        // Iterations in a row that ended with the same best move.
+        let mut stable_iterations = 0;
 
         for depth in 1..=max_depth {
             let previous_score = result.as_ref().map(|r| r.score);
+            self.root_depth = depth;
             let iteration = self.aspiration_search(board, depth, previous_score);
 
             if self.aborted {
@@ -111,15 +187,22 @@ impl Search {
             }
 
             self.report(board, depth, &iteration);
+            let same_move = result.as_ref().is_some_and(|r| r.best_move == iteration.best_move);
+            stable_iterations = if same_move { stable_iterations + 1 } else { 0 };
+            let score_drop = previous_score.map_or(0, |previous| previous - iteration.score);
             result = Some(iteration);
 
             if self.should_stop() {
                 break;
             }
 
-            // A new iteration would most likely not finish in time.
+            // A new iteration would most likely not finish in time. More time while the
+            // best move keeps changing or the score drops, less once it is settled.
             if let Some(soft_time) = self.search_limits.soft_time {
-                if self.start_time.elapsed().as_millis() >= soft_time as u128 {
+                let stability = [1.5, 1.25, 1.0, 0.9, 0.8][stable_iterations.min(4)];
+                let drop = 1.0 + score_drop.clamp(0, 100) as f64 / 200.0;
+                let limit = soft_time as f64 * stability * drop;
+                if self.start_time.elapsed().as_millis() as f64 >= limit {
                     break;
                 }
             }
@@ -178,6 +261,12 @@ impl Search {
             let score = if in_check(&self.ctx, board) { -MATE } else { 0 };
             return SearchResult { best_move: "0000".into(), ponder_move: None, score, nodes: 0 };
         }
+
+        self.eval_stack[0] = if in_check(&self.ctx, board) {
+            NO_EVAL
+        } else {
+            Evaluation::evaluate(&self.ctx, board, &mut self.pawn_table)
+        };
 
         // Best move of the previous iteration first.
         let tt_move = self.transposition_table.probe(board.hash, 0, 0, alpha, beta).best_move;
@@ -247,7 +336,7 @@ impl Search {
         score
     }
 
-    fn search(&mut self, board: &mut Board, depth: i32, ply: i32, mut alpha: i32, beta: i32) -> i32 {
+    fn search(&mut self, board: &mut Board, mut depth: i32, ply: i32, mut alpha: i32, beta: i32) -> i32 {
         if depth <= 0 {
             return self.quiescence(board, ply, alpha, beta);
         }
@@ -267,16 +356,41 @@ impl Search {
         }
 
         let alpha_original = alpha;
+        let pv_node = beta - alpha > 1;
+        let excluded = self.excluded[ply as usize];
         let probe = self.transposition_table.probe(board.hash, depth, ply, alpha, beta);
-        if let Some(score) = probe.cutoff {
-            return score;
+        // Not in PV nodes: there the exact line matters, and a TT score from another
+        // path (or another window) would cut it short. Not without the excluded move either.
+        if !pv_node && excluded.is_null() {
+            if let Some(score) = probe.cutoff {
+                return score;
+            }
         }
 
         let ply_index = ply as usize;
         let previous_move = self.move_stack[ply_index - 1];
         let in_check = in_check(&self.ctx, board);
-        let pv_node = beta - alpha > 1;
         let static_eval = if in_check { -INF } else { Evaluation::evaluate(&self.ctx, board, &mut self.pawn_table) };
+        self.eval_stack[ply_index] = if in_check { NO_EVAL } else { static_eval };
+        // The position got better for the side to move since its last move (two plies ago):
+        // then prune less. Without a comparison (in check) assume it did.
+        let improving = !in_check
+            && (ply_index < 2 || self.eval_stack[ply_index - 2] == NO_EVAL || static_eval > self.eval_stack[ply_index - 2]);
+
+        // A TT bound that proves the static evaluation wrong is the better estimate for pruning.
+        let mut eval = static_eval;
+        if let Some(hit) = probe.hit {
+            if !in_check
+                && hit.score.abs() < MATE - MAX_PLY
+                && match hit.bound {
+                    Bound::Exact => true,
+                    Bound::Lower => hit.score > eval,
+                    Bound::Upper => hit.score < eval,
+                }
+            {
+                eval = hit.score;
+            }
+        }
 
         // Reverse futility pruning: close to the leaves, a position far above beta will
         // stay above it. Not in PV nodes, in check or when mate scores are at stake.
@@ -284,9 +398,9 @@ impl Search {
             && !in_check
             && depth <= RFP_DEPTH
             && beta.abs() < MATE - MAX_PLY
-            && static_eval - RFP_MARGIN * depth >= beta
+            && eval - RFP_MARGIN * (depth - improving as i32) >= beta
         {
-            return static_eval;
+            return eval;
         }
 
         // Null move pruning: if passing the turn still holds beta in a reduced search,
@@ -296,9 +410,10 @@ impl Search {
             && !in_check
             && depth >= NULL_MOVE_DEPTH
             && !previous_move.is_null()
+            && excluded.is_null()
             && beta.abs() < MATE - MAX_PLY
             && has_pieces(board)
-            && static_eval >= beta
+            && eval >= beta
         {
             let reduction = 3 + depth / 4;
             self.move_stack[ply_index] = Move::NULL;
@@ -315,6 +430,12 @@ impl Search {
             }
         }
 
+        // Internal iterative reduction: without a TT move the move ordering is poor, so
+        // search one ply less; this is cheaper and leaves a best move for the next visit.
+        if depth >= IIR_DEPTH && probe.best_move.is_null() {
+            depth -= 1;
+        }
+
         let mut moves = MoveList::default();
         generate_legal_moves(&self.ctx, board, &mut moves);
 
@@ -322,14 +443,10 @@ impl Search {
             return if in_check { -MATE + ply } else { 0 };
         }
 
-        let mut picker = MovePicker::new(
-            board,
-            &mut moves,
-            probe.best_move,
-            self.heuristics.killers[ply_index],
-            self.heuristics.countermove(board, previous_move),
-            previous_move,
-        );
+        let killers = self.heuristics.killers[ply_index];
+        let countermove = self.heuristics.countermove(board, previous_move);
+        let previous = SearchHeuristics::previous(board, previous_move);
+        let mut picker = MovePicker::new(board, &mut moves, probe.best_move, killers, countermove, previous_move);
 
         let mut best_move = Move::NULL;
         let mut best_score: i32 = -INF;
@@ -342,21 +459,59 @@ impl Search {
         let mut searched = 0;
 
         while let Some(mv) = picker.next(&self.ctx, board, &self.heuristics) {
+            if mv == excluded {
+                continue;
+            }
             let quiet = !mv.is_capture() && !mv.is_promotion();
 
             // Pruning of quiet moves close to the leaves, once a move was searched that is
             // not getting mated. Not in PV nodes or in check.
             if quiet && !pv_node && !in_check && searched > 0 && best_score > -MATE + MAX_PLY {
                 // Late move pruning: with good ordering, late quiet moves are rarely better.
-                if depth <= LMP_DEPTH && searched >= (3 + depth * depth) as usize {
+                if depth <= LMP_DEPTH && searched >= ((3 + depth * depth) / (2 - improving as i32)) as usize {
                     picker.skip_quiets();
                     continue;
+                }
+            }
+
+            // SEE pruning: near the leaves, skip moves that lose too much material.
+            if !pv_node && !in_check && searched > 0 && best_score > -MATE + MAX_PLY && depth <= SEE_PRUNE_DEPTH {
+                let margin = if quiet { SEE_QUIET_MARGIN } else { SEE_CAPTURE_MARGIN };
+                if see(&self.ctx, board, mv) < -margin * depth {
+                    continue;
+                }
+            }
+
+            let history = if quiet { self.heuristics.quiet_score(board, mv, previous) } else { 0 };
+
+            // Singular extension: if every other move fails clearly below the TT score
+            // (searched with reduced depth), the TT move is the only good one: search it
+            // one ply deeper. If even the others reach beta, several moves do: cut off.
+            let mut extension = 0;
+            if mv == probe.best_move && excluded.is_null() && depth >= SINGULAR_DEPTH && ply < 2 * self.root_depth {
+                if let Some(hit) = probe.hit {
+                    if hit.depth >= depth - 3 && hit.bound != Bound::Upper && hit.score.abs() < MATE - MAX_PLY {
+                        let singular_beta = hit.score - 2 * depth;
+                        self.excluded[ply_index] = mv;
+                        let score = self.search(board, (depth - 1) / 2, ply, singular_beta - 1, singular_beta);
+                        self.excluded[ply_index] = Move::NULL;
+                        if self.aborted {
+                            return 0;
+                        }
+                        if score < singular_beta {
+                            extension = 1;
+                        } else if singular_beta >= beta {
+                            return singular_beta;
+                        }
+                    }
                 }
             }
 
             self.move_stack[ply_index] = mv;
             let state = board.make_move(mv);
             self.transposition_table.prefetch(board.hash);
+            let gives_check = self::in_check(&self.ctx, board);
+            let new_depth = depth - 1 + extension;
 
             // Late move reductions: with good move ordering, late quiet moves are rarely best.
             let mut reduction = 0;
@@ -365,14 +520,19 @@ impl Search {
                 && !in_check
                 && !mv.is_capture()
                 && !mv.is_promotion()
-                && !self::in_check(&self.ctx, board)
+                && !gives_check
             {
-                reduction = self.reductions[(depth as usize).min(63)][searched.min(63)] - pv_node as i32;
+                reduction = self.reductions[(depth as usize).min(63)][searched.min(63)] - pv_node as i32 + !improving as i32;
+                // Moves that often caused cutoffs elsewhere are reduced less, bad ones more.
+                reduction -= history / LMR_HISTORY_DIVISOR;
+                if mv == killers[0] || mv == killers[1] || mv == countermove {
+                    reduction -= 1;
+                }
                 // The reduced search keeps at least one ply.
                 reduction = reduction.clamp(0, depth - 2);
             }
 
-            let score = self.search_child(board, depth - 1, ply + 1, alpha, beta, searched == 0, reduction);
+            let score = self.search_child(board, new_depth, ply + 1, alpha, beta, searched == 0, reduction);
             board.unmake_move(mv, state);
             searched += 1;
 
@@ -413,7 +573,10 @@ impl Search {
             Bound::Exact
         };
 
-        self.transposition_table.store(board.hash, depth, best_score, flag, best_move, ply);
+        // A search without the excluded move must not overwrite the real result.
+        if excluded.is_null() {
+            self.transposition_table.store(board.hash, depth, best_score, flag, best_move, ply);
+        }
 
         best_score
     }
@@ -539,8 +702,13 @@ impl Search {
     #[inline(always)]
     fn check_limits(&mut self) -> bool {
         self.nodes += 1;
-        if self.nodes & (CHECK_INTERVAL - 1) == 0 && self.should_stop() {
-            self.aborted = true;
+        if self.nodes & (CHECK_INTERVAL - 1) == 0 {
+            if self.helper {
+                self.helper_nodes.fetch_add(CHECK_INTERVAL, Ordering::Relaxed);
+            }
+            if self.should_stop() {
+                self.aborted = true;
+            }
         }
         self.aborted
     }
@@ -581,12 +749,13 @@ impl Search {
             (Some(result.score), None)
         };
 
+        let nodes = self.nodes + self.helper_nodes.load(Ordering::Relaxed);
         let info = InfoLine {
             depth: Some(depth as u32),
             score_cp,
             score_mate,
-            nodes: Some(self.nodes),
-            nps: Some(self.nodes * 1000 / elapsed.max(1)),
+            nodes: Some(nodes),
+            nps: Some(nodes * 1000 / elapsed.max(1)),
             time: Some(elapsed),
             pv: self.principal_variation(board, depth as usize),
         };

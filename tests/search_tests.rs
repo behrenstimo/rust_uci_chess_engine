@@ -47,7 +47,9 @@ fn finds_mate_in_one() {
 
 #[test]
 fn finds_mate_in_two() {
-    let (mut engine, r) = search("k7/8/2K5/8/8/8/8/7R w - - 0 1", depth(4));
+    // Depth 5, not the minimal 4: forward pruning (futility, late move pruning) may skip
+    // the quiet mating moves in the non-PV nodes of a depth-4 search.
+    let (mut engine, r) = search("k7/8/2K5/8/8/8/8/7R w - - 0 1", depth(5));
     assert_eq!(r.score, MATE - 3, "best move {}", r.best_move);
     assert_legal(&mut engine, &r.best_move);
 }
@@ -242,4 +244,57 @@ fn bench_is_deterministic() {
     let second = engine.bench(3).nodes;
     assert!(first > 0);
     assert_eq!(first, second);
+}
+
+// ── Threads and hash ──────────────────────────────────────────────────────────
+
+#[test]
+fn multithreaded_search_is_correct() {
+    let mut engine = engine_at(KIWIPETE);
+    engine.set_option("Threads", Some("4".into()));
+    let before = engine.get_board().clone();
+    let r = engine.go(depth(8));
+    assert_legal(&mut engine, &r.best_move);
+    assert_eq!(*engine.get_board(), before);
+
+    engine.set_position("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1", &[]);
+    let r = engine.go(depth(6));
+    assert_eq!((r.best_move.as_str(), r.score), ("d1d8", MATE - 1));
+
+    // Fewer threads again, and a new game clears all of them.
+    engine.set_option("Threads", Some("2".into()));
+    engine.new_game();
+    engine.set_position(KIWIPETE, &[]);
+    let r = engine.go(depth(6));
+    assert_legal(&mut engine, &r.best_move);
+}
+
+#[test]
+fn multithreaded_search_stops_in_time() {
+    let mut engine = engine_at(KIWIPETE);
+    engine.set_option("Threads", Some("4".into()));
+    let start = Instant::now();
+    let r = engine.go(GoParams { movetime: Some(300), ..Default::default() });
+    assert!(start.elapsed().as_millis() < 1000, "searched {} ms", start.elapsed().as_millis());
+    assert!(r.nodes > 0);
+    assert_legal(&mut engine, &r.best_move);
+}
+
+#[test]
+fn hash_size_can_be_changed() {
+    let mut engine = engine_at(KIWIPETE);
+    engine.set_option("Threads", Some("2".into()));
+    for mb in ["1", "64", "not a number"] {
+        engine.set_option("Hash", Some(mb.into()));
+        let r = engine.go(depth(6));
+        assert_legal(&mut engine, &r.best_move);
+    }
+}
+
+#[test]
+fn bench_ignores_threads() {
+    let mut engine = Engine::new();
+    let single = engine.bench(3).nodes;
+    engine.set_option("Threads", Some("4".into()));
+    assert_eq!(engine.bench(3).nodes, single);
 }
