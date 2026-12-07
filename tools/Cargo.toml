@@ -1,0 +1,14 @@
+# Tools for tuning and testing the engine; a separate package, so the engine itself
+# keeps building without their dependencies. Build with `cargo build --release` in tools/.
+[package]
+name = "tools"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+chess_engine = { path = ".." }
+rand = { version = "0.9", features = ["small_rng"] }
+
+# Not part of a workspace with the engine.
+[workspace]
