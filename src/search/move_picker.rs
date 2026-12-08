@@ -1,3 +1,5 @@
+use std::mem::MaybeUninit;
+
 use crate::{
     board::{mailbox_piece, Board},
     constants::*,
@@ -137,7 +139,8 @@ enum Stage {
 /// or a capture skips the work for the remaining moves.
 pub struct MovePicker<'a> {
     moves: &'a mut MoveList,
-    scores: [i32; MAX_MOVES],
+    /// Only the slots of moves already scored are initialized (no need to clear all of them per node).
+    scores: [MaybeUninit<i32>; MAX_MOVES],
     tt_move: Move,
     killers: [Move; 2],
     countermove: Move,
@@ -169,7 +172,7 @@ impl<'a> MovePicker<'a> {
         };
         Self {
             moves,
-            scores: [0; MAX_MOVES],
+            scores: [const { MaybeUninit::uninit() }; MAX_MOVES],
             tt_move,
             killers,
             countermove,
@@ -208,7 +211,7 @@ impl<'a> MovePicker<'a> {
                         let mv = self.moves.moves[i];
                         if mv.is_capture() || mv.is_promotion() {
                             self.moves.moves.swap(end, i);
-                            self.scores[end] = capture_score(board, heuristics, mv);
+                            self.scores[end] = MaybeUninit::new(capture_score(board, heuristics, mv));
                             end += 1;
                         }
                     }
@@ -258,7 +261,7 @@ impl<'a> MovePicker<'a> {
                 }
                 Stage::ScoreQuiets => {
                     for i in self.noisy_end..self.moves.len {
-                        self.scores[i] = heuristics.quiet_score(board, self.moves.moves[i], self.previous);
+                        self.scores[i] = MaybeUninit::new(heuristics.quiet_score(board, self.moves.moves[i], self.previous));
                     }
                     self.current = self.noisy_end;
                     self.stage = Stage::Quiets;
@@ -289,12 +292,19 @@ impl<'a> MovePicker<'a> {
     }
 
     /// Selection sort step: moves the best scored move of `current..end` to `current` and returns it.
+    /// All moves in `current..end` are scored (by the stage that started).
     #[inline(always)]
     fn pick_best(&mut self, end: usize) -> Move {
+        // SAFETY: the slots current..end were written when their stage started, and swaps
+        // only exchange slots within that range.
+        let score = |scores: &[MaybeUninit<i32>; MAX_MOVES], i: usize| unsafe { scores[i].assume_init() };
         let mut best = self.current;
+        let mut best_score = score(&self.scores, best);
         for i in self.current + 1..end {
-            if self.scores[i] > self.scores[best] {
+            let s = score(&self.scores, i);
+            if s > best_score {
                 best = i;
+                best_score = s;
             }
         }
         self.moves.moves.swap(self.current, best);
@@ -332,72 +342,90 @@ pub(crate) fn loses_material(ctx: &Ctx, board: &Board, mv: Move) -> bool {
     attacker != KING && PIECE_VALUE[attacker] > PIECE_VALUE[mv.captured()] && see(ctx, board, mv) < 0
 }
 
+/// SEE < `threshold`. The exchange wins at most what the move captures (the opponent need
+/// not recapture) and loses at most the piece it puts on the target square back (the
+/// mover need not continue), so SEE is only computed if the threshold lies in between.
+#[inline(always)]
+pub(crate) fn see_below(ctx: &Ctx, board: &Board, mv: Move, threshold: i32) -> bool {
+    let placed = if mv.is_promotion() { mv.promoted() } else { mailbox_piece(board.mailbox[mv.from()]) };
+    let mut gained = if mv.is_capture() { PIECE_VALUE[mv.captured()] } else { 0 };
+    if mv.is_promotion() {
+        gained += PIECE_VALUE[placed] - PIECE_VALUE[PAWN];
+    }
+    if gained - PIECE_VALUE[placed] >= threshold {
+        return false;
+    }
+    if gained < threshold {
+        return true;
+    }
+    see(ctx, board, mv) < threshold
+}
+
 /// Static exchange evaluation: material balance of the capture sequence on `mv.to()`
 /// (for a quiet move: what the opponent wins by capturing the moved piece).
+/// Both sides capture with their least valuable piece and may stop at any point.
 pub(crate) fn see(ctx: &Ctx, board: &Board, mv: Move) -> i32 {
     let us = board.side_to_move;
-    let them = us ^ 1;
     let to = mv.to();
     let from = mv.from();
-    let mut pieces = board.pieces;
-    let mut occupied = board.occupied;
+    let pieces = &board.pieces;
     let moving_piece = mailbox_piece(board.mailbox[from]);
-    let placed_piece = if mv.is_promotion() {
-        mv.promoted()
-    } else {
-        moving_piece
-    };
-    let captured_square = if mv.is_en_passant() {
-        if us == WHITE {
-            to - 8
-        } else {
-            to + 8
-        }
-    } else {
-        to
-    };
-    let captured_piece = if mv.is_en_passant() {
-        PAWN
-    } else {
-        mv.captured()
-    };
-    let captured_value = if mv.is_capture() { PIECE_VALUE[captured_piece] } else { 0 };
-    let mut gain = [0i32; 32];
-    gain[0] = captured_value
-        + if mv.is_promotion() {
-            PIECE_VALUE[placed_piece] - PIECE_VALUE[PAWN]
-        } else {
-            0
-        };
+    let placed_piece = if mv.is_promotion() { mv.promoted() } else { moving_piece };
 
-    pieces[us][moving_piece] &= !(1u64 << from);
+    let mut gain = [0i32; 32];
+    let mut occupied = board.occupied & !(1u64 << from);
     if mv.is_capture() {
-        pieces[them][captured_piece] &= !(1u64 << captured_square);
+        let (captured_square, captured_piece) = if mv.is_en_passant() {
+            (if us == WHITE { to - 8 } else { to + 8 }, PAWN)
+        } else {
+            (to, mv.captured())
+        };
         occupied &= !(1u64 << captured_square);
+        gain[0] = PIECE_VALUE[captured_piece];
     }
-    pieces[us][placed_piece] |= 1u64 << to;
-    occupied &= !(1u64 << from);
+    if mv.is_promotion() {
+        gain[0] += PIECE_VALUE[placed_piece] - PIECE_VALUE[PAWN];
+    }
     occupied |= 1u64 << to;
 
-    let mut side = them;
-    let mut occupant_side = us;
-    let mut occupant_piece = placed_piece;
+    // Pieces of both sides attacking `to`. A piece that captures leaves `occupied`, and
+    // only the sliders behind it can be uncovered, so the attackers are updated, not recomputed.
+    let diagonal = pieces[WHITE][BISHOP] | pieces[WHITE][QUEEN] | pieces[BLACK][BISHOP] | pieces[BLACK][QUEEN];
+    let orthogonal = pieces[WHITE][ROOK] | pieces[WHITE][QUEEN] | pieces[BLACK][ROOK] | pieces[BLACK][QUEEN];
+    let mut attackers = (pieces[WHITE][PAWN] & PAWN_ATTACKS[BLACK][to]
+        | pieces[BLACK][PAWN] & PAWN_ATTACKS[WHITE][to]
+        | (pieces[WHITE][KNIGHT] | pieces[BLACK][KNIGHT]) & KNIGHT_ATTACKS[to]
+        | (pieces[WHITE][KING] | pieces[BLACK][KING]) & KING_ATTACKS[to]
+        | diagonal & ctx.magic.bishop_attacks(to, occupied)
+        | orthogonal & ctx.magic.rook_attacks(to, occupied))
+        & occupied;
+
+    let mut side = us ^ 1;
+    let mut occupant = placed_piece;
     let mut depth = 0usize;
     while depth + 1 < gain.len() {
-        let attackers = attackers_to(ctx, &pieces, to, occupied, side);
-        let Some((attacker_square, attacker_piece)) =
-            least_valuable_attacker(attackers, &pieces[side])
-        else {
+        let side_attackers = attackers & board.by_color[side];
+        if side_attackers == 0 {
             break;
-        };
+        }
+        let mut piece = PAWN;
+        while side_attackers & pieces[side][piece] == 0 {
+            piece += 1;
+        }
+        let square = (side_attackers & pieces[side][piece]).trailing_zeros();
+
         depth += 1;
-        gain[depth] = PIECE_VALUE[occupant_piece] - gain[depth - 1];
-        pieces[occupant_side][occupant_piece] &= !(1u64 << to);
-        pieces[side][attacker_piece] &= !(1u64 << attacker_square);
-        pieces[side][attacker_piece] |= 1u64 << to;
-        occupied &= !(1u64 << attacker_square);
-        occupant_side = side;
-        occupant_piece = attacker_piece;
+        gain[depth] = PIECE_VALUE[occupant] - gain[depth - 1];
+        occupied &= !(1u64 << square);
+        // Pawns, bishops, queens and kings attack along diagonals, rooks, queens and kings along lines.
+        if piece != KNIGHT && piece != ROOK {
+            attackers |= diagonal & ctx.magic.bishop_attacks(to, occupied);
+        }
+        if piece == ROOK || piece == QUEEN || piece == KING {
+            attackers |= orthogonal & ctx.magic.rook_attacks(to, occupied);
+        }
+        attackers &= occupied;
+        occupant = piece;
         side ^= 1;
     }
     while depth > 0 {
@@ -405,32 +433,6 @@ pub(crate) fn see(ctx: &Ctx, board: &Board, mv: Move) -> i32 {
         gain[depth] = -(-gain[depth]).max(gain[depth + 1]);
     }
     gain[0]
-}
-
-fn attackers_to(
-    ctx: &Ctx,
-    pieces: &[[u64; 6]; 2],
-    square: usize,
-    occupied: u64,
-    side: usize,
-) -> u64 {
-    let bishops = pieces[side][BISHOP] | pieces[side][QUEEN];
-    let rooks = pieces[side][ROOK] | pieces[side][QUEEN];
-    pieces[side][PAWN] & PAWN_ATTACKS[side ^ 1][square]
-        | pieces[side][KNIGHT] & KNIGHT_ATTACKS[square]
-        | bishops & ctx.magic.bishop_attacks(square, occupied)
-        | rooks & ctx.magic.rook_attacks(square, occupied)
-        | pieces[side][KING] & KING_ATTACKS[square]
-}
-
-fn least_valuable_attacker(attackers: u64, pieces: &[u64; 6]) -> Option<(usize, usize)> {
-    for piece in PAWN..=KING {
-        let candidates = attackers & pieces[piece];
-        if candidates != 0 {
-            return Some((candidates.trailing_zeros() as usize, piece));
-        }
-    }
-    None
 }
 
 #[inline(always)]
@@ -585,6 +587,153 @@ mod tests {
         let mv: Move = moves.moves[..moves.len].iter().copied().find(|m| m.to_uci() == uci)
             .unwrap_or_else(|| panic!("{uci} not legal in {fen}"));
         see(ctx, &board, mv)
+    }
+
+    /// The previous SEE implementation (attackers recomputed at every step), as a reference.
+        /// Static exchange evaluation: material balance of the capture sequence on `mv.to()`
+    /// (for a quiet move: what the opponent wins by capturing the moved piece).
+    fn see_reference(ctx: &Ctx, board: &Board, mv: Move) -> i32 {
+        let us = board.side_to_move;
+        let them = us ^ 1;
+        let to = mv.to();
+        let from = mv.from();
+        let mut pieces = board.pieces;
+        let mut occupied = board.occupied;
+        let moving_piece = mailbox_piece(board.mailbox[from]);
+        let placed_piece = if mv.is_promotion() {
+            mv.promoted()
+        } else {
+            moving_piece
+        };
+        let captured_square = if mv.is_en_passant() {
+            if us == WHITE {
+                to - 8
+            } else {
+                to + 8
+            }
+        } else {
+            to
+        };
+        let captured_piece = if mv.is_en_passant() {
+            PAWN
+        } else {
+            mv.captured()
+        };
+        let captured_value = if mv.is_capture() { PIECE_VALUE[captured_piece] } else { 0 };
+        let mut gain = [0i32; 32];
+        gain[0] = captured_value
+            + if mv.is_promotion() {
+                PIECE_VALUE[placed_piece] - PIECE_VALUE[PAWN]
+            } else {
+                0
+            };
+
+        pieces[us][moving_piece] &= !(1u64 << from);
+        if mv.is_capture() {
+            pieces[them][captured_piece] &= !(1u64 << captured_square);
+            occupied &= !(1u64 << captured_square);
+        }
+        pieces[us][placed_piece] |= 1u64 << to;
+        occupied &= !(1u64 << from);
+        occupied |= 1u64 << to;
+
+        let mut side = them;
+        let mut occupant_side = us;
+        let mut occupant_piece = placed_piece;
+        let mut depth = 0usize;
+        while depth + 1 < gain.len() {
+            let attackers = attackers_to(ctx, &pieces, to, occupied, side);
+            let Some((attacker_square, attacker_piece)) =
+                least_valuable_attacker(attackers, &pieces[side])
+            else {
+                break;
+            };
+            depth += 1;
+            gain[depth] = PIECE_VALUE[occupant_piece] - gain[depth - 1];
+            pieces[occupant_side][occupant_piece] &= !(1u64 << to);
+            pieces[side][attacker_piece] &= !(1u64 << attacker_square);
+            pieces[side][attacker_piece] |= 1u64 << to;
+            occupied &= !(1u64 << attacker_square);
+            occupant_side = side;
+            occupant_piece = attacker_piece;
+            side ^= 1;
+        }
+        while depth > 0 {
+            depth -= 1;
+            gain[depth] = -(-gain[depth]).max(gain[depth + 1]);
+        }
+        gain[0]
+    }
+
+    fn attackers_to(
+        ctx: &Ctx,
+        pieces: &[[u64; 6]; 2],
+        square: usize,
+        occupied: u64,
+        side: usize,
+    ) -> u64 {
+        let bishops = pieces[side][BISHOP] | pieces[side][QUEEN];
+        let rooks = pieces[side][ROOK] | pieces[side][QUEEN];
+        pieces[side][PAWN] & PAWN_ATTACKS[side ^ 1][square]
+            | pieces[side][KNIGHT] & KNIGHT_ATTACKS[square]
+            | bishops & ctx.magic.bishop_attacks(square, occupied)
+            | rooks & ctx.magic.rook_attacks(square, occupied)
+            | pieces[side][KING] & KING_ATTACKS[square]
+    }
+
+    fn least_valuable_attacker(attackers: u64, pieces: &[u64; 6]) -> Option<(usize, usize)> {
+        for piece in PAWN..=KING {
+            let candidates = attackers & pieces[piece];
+            if candidates != 0 {
+                return Some((candidates.trailing_zeros() as usize, piece));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn see_matches_reference_implementation() {
+        let ctx = Ctx::init();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut random = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut compared = 0;
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        ] {
+            // Random games from each position; every legal move of every position is compared.
+            for _ in 0..40 {
+                let mut board = Board::from_fen(fen);
+                for _ in 0..60 {
+                    let moves = legal(&ctx, &board);
+                    if moves.len == 0 {
+                        break;
+                    }
+                    for &mv in &moves.moves[..moves.len] {
+                        assert_eq!(see(&ctx, &board, mv), see_reference(&ctx, &board, mv), "{} {}", board_fen(&board), mv.to_uci());
+                        let value = see(&ctx, &board, mv);
+                        for threshold in [-500, -360, -300, -100, -60, 0, 1, 100, 300] {
+                            assert_eq!(see_below(&ctx, &board, mv, threshold), value < threshold);
+                        }
+                        compared += 1;
+                    }
+                    board.make_move(moves.moves[random(moves.len)]);
+                }
+            }
+        }
+        assert!(compared > 100_000, "{compared}");
+    }
+
+    fn board_fen(board: &Board) -> String {
+        format!("{board}")
     }
 
     #[test]

@@ -5,9 +5,9 @@ mod search_limits;
 
 pub use transposition_table::TranspositionTable;
 
-use std::{cmp::max, sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, Instant}};
+use std::{cmp::max, mem::MaybeUninit, sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, Instant}};
 
-use crate::{board::{Board, mailbox_piece}, constants::*, context::Ctx, engine::SearchResult, evaluation::{Evaluation, PawnTable}, movegen::{moves::{Move, MoveList}, *}, search::{move_picker::{loses_material, see, MovePicker, SearchHeuristics}, search_limits::SearchLimits, transposition_table::Bound}, uci::{GoParams, InfoLine, UciResponse}};
+use crate::{board::{Board, mailbox_piece}, constants::*, context::Ctx, engine::SearchResult, evaluation::{Evaluation, PawnTable}, movegen::{moves::{Move, MoveList}, *}, search::{move_picker::{loses_material, see_below, MovePicker, SearchHeuristics}, search_limits::SearchLimits, transposition_table::{Bound, TTProbe}}, uci::{GoParams, InfoLine, UciResponse}};
 
 /// Default size of the transposition table (UCI option Hash).
 pub const DEFAULT_HASH_MB: usize = 32;
@@ -311,7 +311,8 @@ impl Search {
             } else {
                 Bound::Upper
             };
-            self.transposition_table.store(board.hash, depth, best_score, bound, best_move, 0);
+            let eval = self.eval_stack[0];
+            self.transposition_table.store(board.hash, depth, best_score, bound, best_move, 0, (eval != NO_EVAL).then_some(eval));
         }
         SearchResult { best_move: best_move.to_uci(), ponder_move: None, score: best_score, nodes: 0 }
     }
@@ -370,7 +371,7 @@ impl Search {
         let ply_index = ply as usize;
         let previous_move = self.move_stack[ply_index - 1];
         let in_check = in_check(&self.ctx, board);
-        let static_eval = if in_check { -INF } else { Evaluation::evaluate(&self.ctx, board, &mut self.pawn_table) };
+        let static_eval = if in_check { -INF } else { self.static_eval(board, &probe) };
         self.eval_stack[ply_index] = if in_check { NO_EVAL } else { static_eval };
         // The position got better for the side to move since its last move (two plies ago):
         // then prune less. Without a comparison (in check) assume it did.
@@ -453,7 +454,8 @@ impl Search {
 
         // Moves searched without a cutoff; they get a history malus on a later cutoff.
         // Quiet moves are collected from the front, captures from the back.
-        let mut tried = [Move::NULL; MAX_MOVES];
+        // Only tried[..quiet_count] and tried[capture_start..] are written (no need to clear it per node).
+        let mut tried = [const { MaybeUninit::<Move>::uninit() }; MAX_MOVES];
         let mut quiet_count = 0;
         let mut capture_start = MAX_MOVES;
         let mut searched = 0;
@@ -477,7 +479,7 @@ impl Search {
             // SEE pruning: near the leaves, skip moves that lose too much material.
             if !pv_node && !in_check && searched > 0 && best_score > -MATE + MAX_PLY && depth <= SEE_PRUNE_DEPTH {
                 let margin = if quiet { SEE_QUIET_MARGIN } else { SEE_CAPTURE_MARGIN };
-                if see(&self.ctx, board, mv) < -margin * depth {
+                if see_below(&self.ctx, board, mv, -margin * depth) {
                     continue;
                 }
             }
@@ -510,17 +512,17 @@ impl Search {
             self.move_stack[ply_index] = mv;
             let state = board.make_move(mv);
             self.transposition_table.prefetch(board.hash);
-            let gives_check = self::in_check(&self.ctx, board);
             let new_depth = depth - 1 + extension;
 
             // Late move reductions: with good move ordering, late quiet moves are rarely best.
+            // Not for checking moves (tested last, as it is the most expensive condition).
             let mut reduction = 0;
             if depth >= LMR_MIN_DEPTH
                 && searched >= LMR_MIN_MOVES
                 && !in_check
                 && !mv.is_capture()
                 && !mv.is_promotion()
-                && !gives_check
+                && !self::in_check(&self.ctx, board)
             {
                 reduction = self.reductions[(depth as usize).min(63)][searched.min(63)] - pv_node as i32 + !improving as i32;
                 // Moves that often caused cutoffs elsewhere are reduced less, bad ones more.
@@ -549,18 +551,18 @@ impl Search {
 
             if alpha >= beta {
                 if mv.is_capture() {
-                    self.heuristics.update_capture(board, depth, mv, &tried[capture_start..]);
+                    self.heuristics.update_capture(board, depth, mv, initialized(&tried[capture_start..]));
                 } else if !mv.is_promotion() {
-                    self.heuristics.update_quiet(board, ply_index, depth, mv, &tried[..quiet_count], previous_move);
+                    self.heuristics.update_quiet(board, ply_index, depth, mv, initialized(&tried[..quiet_count]), previous_move);
                 }
                 break;
             }
 
             if mv.is_capture() {
                 capture_start -= 1;
-                tried[capture_start] = mv;
+                tried[capture_start] = MaybeUninit::new(mv);
             } else if !mv.is_promotion() {
-                tried[quiet_count] = mv;
+                tried[quiet_count] = MaybeUninit::new(mv);
                 quiet_count += 1;
             }
         }
@@ -575,10 +577,19 @@ impl Search {
 
         // A search without the excluded move must not overwrite the real result.
         if excluded.is_null() {
-            self.transposition_table.store(board.hash, depth, best_score, flag, best_move, ply);
+            self.transposition_table.store(board.hash, depth, best_score, flag, best_move, ply, (!in_check).then_some(static_eval));
         }
 
         best_score
+    }
+
+    /// The static evaluation, taken from the TT entry if it has one.
+    #[inline(always)]
+    fn static_eval(&mut self, board: &Board, probe: &TTProbe) -> i32 {
+        match probe.hit.and_then(|hit| hit.eval) {
+            Some(eval) => eval,
+            None => Evaluation::evaluate(&self.ctx, board, &mut self.pawn_table),
+        }
     }
 
     fn quiescence(&mut self, board: &mut Board, ply: i32, mut alpha: i32, beta: i32) -> i32 {
@@ -605,10 +616,10 @@ impl Search {
         let mut stand_pat = -INF;
 
         if !in_check {
-            stand_pat = Evaluation::evaluate(&self.ctx, board, &mut self.pawn_table);
+            stand_pat = self.static_eval(board, &probe);
 
             if stand_pat >= beta {
-                self.transposition_table.store(board.hash, 0, stand_pat, Bound::Lower, Move::NULL, ply);
+                self.transposition_table.store(board.hash, 0, stand_pat, Bound::Lower, Move::NULL, ply, Some(stand_pat));
                 return stand_pat;
             }
 
@@ -625,29 +636,38 @@ impl Search {
             generate_captures(&self.ctx, board, &mut moves);
         }
 
+        // The static evaluation for the TT (none in check).
+        let eval = (!in_check).then_some(stand_pat);
+
         if moves.len == 0 {
             if in_check {
                 return -MATE + ply;
             }
 
-            self.store_qsearch(board.hash, alpha, alpha_original, beta, Move::NULL, ply);
+            self.store_qsearch(board.hash, alpha, alpha_original, beta, Move::NULL, ply, eval);
             return alpha;
         }
 
-        let mut scores = [0i32; MAX_MOVES];
+        // Only the slots 0..moves.len are written (no need to clear all of them per node).
+        let mut scores = [const { MaybeUninit::<i32>::uninit() }; MAX_MOVES];
         for i in 0..moves.len {
             let mv = moves.moves[i];
-            scores[i] = if mv == probe.best_move { i32::MAX } else { mvv_lva(board, mv) };
+            scores[i] = MaybeUninit::new(if mv == probe.best_move { i32::MAX } else { mvv_lva(board, mv) });
         }
+        // SAFETY: only slots below moves.len are read, and those were written above.
+        let score_of = |scores: &[MaybeUninit<i32>; MAX_MOVES], i: usize| unsafe { scores[i].assume_init() };
 
         let mut best_move = Move::NULL;
 
         for i in 0..moves.len {
             // Selection sort step: the best remaining move is often enough for a cutoff.
             let mut best = i;
+            let mut best_score = score_of(&scores, i);
             for j in i + 1..moves.len {
-                if scores[j] > scores[best] {
+                let s = score_of(&scores, j);
+                if s > best_score {
                     best = j;
+                    best_score = s;
                 }
             }
             moves.moves.swap(i, best);
@@ -676,7 +696,7 @@ impl Search {
             }
 
             if score >= beta {
-                self.transposition_table.store(board.hash, 0, score, Bound::Lower, mv, ply);
+                self.transposition_table.store(board.hash, 0, score, Bound::Lower, mv, ply, eval);
                 return score;
             }
 
@@ -688,13 +708,14 @@ impl Search {
 
         // In check, if every evasion was searched and alpha was never raised, alpha
         // is still a correct upper bound, because the best evasion scored at most alpha.
-        self.store_qsearch(board.hash, alpha, alpha_original, beta, best_move, ply);
+        self.store_qsearch(board.hash, alpha, alpha_original, beta, best_move, ply, eval);
         alpha
     }
 
-    fn store_qsearch(&mut self, hash: u64, score: i32, alpha_original: i32, beta: i32, best_move: Move, ply: i32) {
+    #[allow(clippy::too_many_arguments)]
+    fn store_qsearch(&mut self, hash: u64, score: i32, alpha_original: i32, beta: i32, best_move: Move, ply: i32, eval: Option<i32>) {
         let bound = if score <= alpha_original { Bound::Upper } else if score >= beta { Bound::Lower } else { Bound::Exact };
-        self.transposition_table.store(hash, 0, score, bound, best_move, ply);
+        self.transposition_table.store(hash, 0, score, bound, best_move, ply, eval);
     }
 
     /// Counts the node and checks the limits every `CHECK_INTERVAL` nodes.
@@ -789,6 +810,14 @@ impl Search {
         }
         pv
     }
+}
+
+/// The moves of `slots`, all of which were written.
+#[inline(always)]
+fn initialized(slots: &[MaybeUninit<Move>]) -> &[Move] {
+    // SAFETY: MaybeUninit<Move> has the layout of Move, and the callers only pass slots
+    // they wrote (tried[..quiet_count] and tried[capture_start..] in `search`).
+    unsafe { &*(slots as *const [MaybeUninit<Move>] as *const [Move]) }
 }
 
 #[inline(always)]
