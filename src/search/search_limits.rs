@@ -80,7 +80,11 @@ impl SearchLimits {
     }
 
     fn calculate_time(tc: TimeControl) -> u64 {
-        let moves_to_go = tc.moves_to_go.unwrap_or(30);
+        // Without "movestogo", plan for 20 more moves. Games usually last longer, but the
+        // stability scaling stops most searches well before the optimum, and the share of
+        // the shrinking clock gets smaller every move. In self-play 20 beat 30 by ~26 Elo
+        // (800 games); 15 was no better than 20.
+        let moves_to_go = tc.moves_to_go.unwrap_or(20);
 
         let base = tc.remaining / moves_to_go;
         let increment_bonus = tc.increment * 3 / 4;
@@ -105,13 +109,13 @@ mod tests {
 
     #[test]
     fn clock_time_is_split_into_soft_and_hard_limit() {
-        // 60 s / 30 moves = 2000 ms optimum.
+        // 60 s / 20 moves = 3000 ms optimum.
         let l = limits(GoParams { wtime: Some(60_000), btime: Some(1), ..Default::default() });
-        assert_eq!((l.soft_time, l.movetime), (Some(1_200), Some(6_000)));
+        assert_eq!((l.soft_time, l.movetime), (Some(1_800), Some(9_000)));
 
         // Black's clock is used for Black.
         let l = SearchLimits::init(&GoParams { wtime: Some(1), btime: Some(60_000), ..Default::default() }, BLACK);
-        assert_eq!(l.movetime, Some(6_000));
+        assert_eq!(l.movetime, Some(9_000));
     }
 
     #[test]
