@@ -14,8 +14,6 @@ pub const ROOK:     PieceType = 3;
 pub const QUEEN:    PieceType = 4;
 pub const KING:     PieceType = 5;
 
-pub const PIECE_MASK: u8 = 0b0111;
-
 pub const WHITE_KINGSIDE:  u8 = 0b0001;
 pub const WHITE_QUEENSIDE: u8 = 0b0010;
 pub const BLACK_KINGSIDE:  u8 = 0b0100;
@@ -53,9 +51,6 @@ pub const RANKS: [u64; 64] = {
 pub const FILE_A: u64 = 0x0101_0101_0101_0101;
 pub const FILE_H: u64 = 0x8080_8080_8080_8080;
 
-pub const PAWN_ATTACKS_LEFT:  u64 = !FILE_H;
-pub const PAWN_ATTACKS_RIGHT: u64 = !FILE_A;
-
 pub type Flag = u8;
 pub const PROMOTION_MASK: Flag = 0b0000_0111;
 pub const PROMOTE_QUEEN:  Flag = 0b0000_0100;
@@ -70,14 +65,12 @@ pub const CASTLING:       Flag = 0b1000_0000;
 
 pub const INF: i32 = 30_000;
 pub const MATE: i32 = 29_000;
-pub const NO_SCORE: i32 = i32::MIN;
 pub const MAX_PLY: i32 = 256;
 pub const MAX_MOVES: usize = 256;
 
 pub static ZOBRIST: Zobrist = generate_zobrist();
 
 pub const PROMOTION_BONUS: i32 = 20_000;
-pub const CAPTURE_VALUE_MULTIPLIER: i32 = 16;
 pub const HISTORY_MAX: i32 = 16_384;
 
 pub const PIECE_VALUE: [i32; 6] = [

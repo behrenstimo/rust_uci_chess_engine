@@ -1,4 +1,3 @@
-mod evaluation_result;
 mod transposition_table;
 mod move_picker;
 mod search_limits;
@@ -259,7 +258,7 @@ impl Search {
 
         if moves.len == 0 {
             let score = if in_check(&self.ctx, board) { -MATE } else { 0 };
-            return SearchResult { best_move: "0000".into(), ponder_move: None, score, nodes: 0 };
+            return SearchResult { best_move: "0000".into(), score, nodes: 0 };
         }
 
         self.eval_stack[0] = if in_check(&self.ctx, board) {
@@ -314,7 +313,7 @@ impl Search {
             let eval = self.eval_stack[0];
             self.transposition_table.store(board.hash, depth, best_score, bound, best_move, 0, (eval != NO_EVAL).then_some(eval));
         }
-        SearchResult { best_move: best_move.to_uci(), ponder_move: None, score: best_score, nodes: 0 }
+        SearchResult { best_move: best_move.to_uci(), score: best_score, nodes: 0 }
     }
 
     /// Principal variation search: the first move is searched with the full window. The

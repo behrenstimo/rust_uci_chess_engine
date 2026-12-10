@@ -8,7 +8,6 @@ pub enum UciCommand {
     Stop,
     Quit,
     SetOption { name: String, value: Option<String> },
-    PonderHit,
     /// Non-standard: `bench [depth]` searches a fixed set of positions.
     Bench(Option<u32>),
     Unknown(String),
@@ -26,7 +25,6 @@ pub struct GoParams {
     pub movetime: Option<u64>,
     pub nodes: Option<u64>,
 
-    pub mate: Option<u8>,
     pub infinite: bool,
 }
 
@@ -41,7 +39,6 @@ impl UciCommand {
             Some("ucinewgame") => UciCommand::UciNewGame,
             Some("stop") => UciCommand::Stop,
             Some("quit") => UciCommand::Quit,
-            Some("ponderhit") => UciCommand::PonderHit,
             Some("position") => Self::parse_position(tokens),
             Some("go") => UciCommand::Go(Self::parse_go(tokens)),
             Some("setoption") => Self::parse_setoption(tokens),
@@ -84,7 +81,6 @@ impl UciCommand {
                 "movetime" => params.movetime = tokens.next().and_then(|v| v.parse().ok()),
                 "movestogo" => params.movestogo = tokens.next().and_then(|v| v.parse().ok()),
                 "nodes" => params.nodes = tokens.next().and_then(|v| v.parse().ok()),
-                "mate" => params.mate = tokens.next().and_then(|v| v.parse().ok()),
                 "infinite" => params.infinite = true,
                 _ => {}
             }

@@ -17,7 +17,6 @@ pub struct SearchLimits {
     pub soft_time: Option<u64>,
     pub depth: Option<u32>,
     pub nodes: Option<u64>,
-    pub mate: Option<u8>,
 
     pub infinite: bool,
 }
@@ -62,7 +61,6 @@ impl SearchLimits {
             soft_time,
             depth: params.depth,
             nodes: params.nodes,
-            mate: params.mate,
             infinite: params.infinite
         }
     }
@@ -74,7 +72,6 @@ impl SearchLimits {
             soft_time: None,
             depth: Option::None,
             nodes: Option::None,
-            mate: Option::None,
             infinite: false
         }
     }

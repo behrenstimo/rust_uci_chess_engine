@@ -147,7 +147,7 @@ fn random_move_sequence(engine: &mut Engine, fen: &str, depth: usize) {
     let mut snapshots = Vec::with_capacity(depth);
     let mut moves = Vec::with_capacity(depth);
 
-    for i in 0..depth {
+    for _ in 0..depth {
         let move_list = &mut MoveList {moves: [Move(0); 256], len: 0};
         engine.get_legal_moves(move_list);
         let board = engine.get_board();

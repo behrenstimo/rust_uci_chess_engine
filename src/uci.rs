@@ -86,14 +86,10 @@ impl UciHandler {
             UciCommand::Position { fen, moves } => self.engine.set_position(&fen, &moves),
             UciCommand::Go(params) => {
                 let result = self.engine.go(params);
-                self.send(UciResponse::BestMove {
-                    mv: result.best_move,
-                    ponder: result.ponder_move,
-                });
+                self.send(UciResponse::BestMove(result.best_move));
             }
             UciCommand::Stop => self.engine.stop(),
             UciCommand::SetOption { name, value } => self.engine.set_option(&name, value),
-            UciCommand::PonderHit => self.engine.ponder_hit(),
             UciCommand::Bench(depth) => Self::print_bench(&mut self.engine, depth),
             UciCommand::Quit => return false,
             UciCommand::Unknown(_) => {} // silently ignore per UCI convention

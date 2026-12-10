@@ -4,7 +4,7 @@ pub enum UciResponse {
     Option(&'static str),
     UciOk,
     ReadyOk,
-    BestMove { mv: String, ponder: Option<String> },
+    BestMove(String),
     Info(InfoLine),
 }
 
@@ -30,13 +30,7 @@ impl std::fmt::Display for UciResponse {
             UciResponse::Option(option) => write!(f, "option {option}"),
             UciResponse::UciOk => write!(f, "uciok"),
             UciResponse::ReadyOk => write!(f, "readyok"),
-            UciResponse::BestMove { mv, ponder } => {
-                write!(f, "bestmove {mv}")?;
-                if let Some(p) = ponder {
-                    write!(f, " ponder {p}")?;
-                }
-                Ok(())
-            }
+            UciResponse::BestMove(mv) => write!(f, "bestmove {mv}"),
             UciResponse::Info(info) => {
                 write!(f, "info")?;
                 if let Some(d) = info.depth { write!(f, " depth {d}")?; }

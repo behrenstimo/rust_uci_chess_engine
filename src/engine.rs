@@ -24,7 +24,6 @@ pub struct Engine {
 
 pub struct SearchResult {
     pub best_move: String,
-    pub ponder_move: Option<String>,
     pub score: i32,
     pub nodes: u64,
 }
@@ -89,7 +88,7 @@ impl Engine {
     pub fn go(&mut self, params: GoParams) -> SearchResult {
         if self.own_book && !params.infinite {
             if let Some(mv) = self.book.pick(&self.search.ctx, &self.board) {
-                return SearchResult { best_move: mv.to_uci(), ponder_move: None, score: 0, nodes: 0 };
+                return SearchResult { best_move: mv.to_uci(), score: 0, nodes: 0 };
             }
         }
         self.search_position(params, true)
@@ -152,8 +151,6 @@ impl Engine {
         self.search.clear();
         BenchResult { nodes, millis: start.elapsed().as_millis() as u64 }
     }
-
-    pub fn ponder_hit(&mut self) {}
 
     /// Option names are case-insensitive (UCI).
     pub fn set_option(&mut self, name: &str, value: Option<String>) {
