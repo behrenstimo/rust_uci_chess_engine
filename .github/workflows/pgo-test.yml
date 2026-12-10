@@ -1,0 +1,57 @@
+# Builds the engine twice from the same code, normally and with profile-guided
+# optimization (PGO, trained on the bench), and uploads both exes to compare their
+# speed. Started by hand: Actions tab > "PGO test" > "Run workflow".
+name: PGO test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      CPU_FLAGS: -C target-cpu=x86-64-v3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
+
+      - name: Normal build
+        run: |
+          RUSTFLAGS="$CPU_FLAGS" cargo build --release --target-dir target/normal
+          cp target/normal/release/chess_engine.exe chess_engine-normal.exe
+
+      - name: Instrumented build and profile collection
+        run: |
+          RUSTFLAGS="$CPU_FLAGS -Cprofile-generate=$(pwd -W)/pgo-data" cargo build --release --target-dir target/pgo-gen
+          target/pgo-gen/release/chess_engine.exe bench 13
+
+      - name: PGO build
+        run: |
+          PROFDATA="$(rustc --print sysroot)/lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-profdata.exe"
+          "$PROFDATA" merge -o "$(pwd -W)/merged.profdata" pgo-data
+          RUSTFLAGS="$CPU_FLAGS -Cprofile-use=$(pwd -W)/merged.profdata" cargo build --release --target-dir target/pgo-use
+          cp target/pgo-use/release/chess_engine.exe chess_engine-pgo.exe
+
+      - name: Same search, speed on the runner
+        run: |
+          normal=$(./chess_engine-normal.exe bench 11 | grep "Nodes searched")
+          pgo=$(./chess_engine-pgo.exe bench 11 | grep "Nodes searched")
+          echo "normal: $normal"; echo "pgo:    $pgo"
+          [ "$normal" = "$pgo" ] || { echo "node counts differ"; exit 1; }
+          for round in 1 2 3; do
+            for exe in normal pgo; do
+              echo "$exe: $(./chess_engine-$exe.exe bench 13 | grep Time)"
+            done
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pgo-test
+          path: |
+            chess_engine-normal.exe
+            chess_engine-pgo.exe
