@@ -5,3 +5,7 @@ edition = "2024"
 
 [dependencies]
 rand = "0.9"
+
+[features]
+# NNUE evaluation (src/nnue.rs) in place of the handcrafted one; needs nets/nnue.bin.
+nnue = []

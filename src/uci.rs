@@ -73,7 +73,11 @@ impl UciHandler {
         match cmd {
             UciCommand::Uci => {
                 self.send(UciResponse::Id {
-                    name: concat!("NullpointerEngine ", env!("CARGO_PKG_VERSION")).into(),
+                    name: if cfg!(feature = "nnue") {
+                        concat!("NullpointerEngine NNUE ", env!("CARGO_PKG_VERSION"))
+                    } else {
+                        concat!("NullpointerEngine ", env!("CARGO_PKG_VERSION"))
+                    }.into(),
                     author: "Timo Behrens".into(),
                 });
                 self.send(UciResponse::Option("name Hash type spin default 32 min 1 max 65536"));

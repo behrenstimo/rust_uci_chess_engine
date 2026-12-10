@@ -586,7 +586,7 @@ impl Board {
 
 /// Rook (from, to) squares for a castling move, given the king's destination.
 #[inline(always)]
-fn castling_rook_squares(king_to: usize) -> (usize, usize) {
+pub(crate) fn castling_rook_squares(king_to: usize) -> (usize, usize) {
     match king_to as u8 {
         G1 => (H1 as usize, F1 as usize),
         C1 => (A1 as usize, D1 as usize),

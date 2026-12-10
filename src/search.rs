@@ -6,7 +6,11 @@ pub use transposition_table::TranspositionTable;
 
 use std::{cmp::max, mem::MaybeUninit, sync::{Arc, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, Instant}};
 
-use crate::{board::{Board, mailbox_piece}, constants::*, context::Ctx, engine::SearchResult, evaluation::{Evaluation, PawnTable}, movegen::{moves::{Move, MoveList}, *}, search::{move_picker::{loses_material, see_below, MovePicker, SearchHeuristics}, search_limits::SearchLimits, transposition_table::{Bound, TTProbe}}, uci::{GoParams, InfoLine, UciResponse}};
+use crate::{board::{Board, history::IrreversibleState, mailbox_piece}, constants::*, context::Ctx, engine::SearchResult, movegen::{moves::{Move, MoveList}, *}, search::{move_picker::{loses_material, see_below, MovePicker, SearchHeuristics}, search_limits::SearchLimits, transposition_table::{Bound, TTProbe}}, uci::{GoParams, InfoLine, UciResponse}};
+#[cfg(not(feature = "nnue"))]
+use crate::evaluation::{Evaluation, PawnTable};
+#[cfg(feature = "nnue")]
+use crate::nnue::{AccumulatorStack, NETWORK};
 
 /// Default size of the transposition table (UCI option Hash).
 pub const DEFAULT_HASH_MB: usize = 32;
@@ -62,7 +66,11 @@ pub struct Search {
     helper: bool,
     /// Nodes of the helper threads, published every CHECK_INTERVAL nodes (for info lines).
     helper_nodes: Arc<AtomicU64>,
+    #[cfg(not(feature = "nnue"))]
     pawn_table: PawnTable,
+    /// Hidden layers of the NNUE along the search path.
+    #[cfg(feature = "nnue")]
+    nnue: AccumulatorStack,
     search_limits: SearchLimits,
     /// Set from outside (UCI "stop"/"quit") to end the search as soon as possible.
     pub stop: Arc<AtomicBool>,
@@ -96,7 +104,10 @@ impl Search {
             transposition_table: Arc::new(TranspositionTable::with_mb(DEFAULT_HASH_MB)),
             helper: false,
             helper_nodes: Arc::new(AtomicU64::new(0)),
+            #[cfg(not(feature = "nnue"))]
             pawn_table: PawnTable::new(),
+            #[cfg(feature = "nnue")]
+            nnue: AccumulatorStack::new(),
             search_limits: SearchLimits::empty(),
             stop: Arc::new(AtomicBool::new(false)),
             aborted: false,
@@ -162,6 +173,8 @@ impl Search {
         }
         self.heuristics.clear_killers();
         self.root_history_len = board.history.len();
+        #[cfg(feature = "nnue")]
+        self.nnue.reset(&NETWORK, board);
 
         // Without a depth limit the search runs until a time/node limit or "stop".
         let max_depth = self.search_limits.depth.map_or(MAX_PLY - 1, |d| (d as i32).clamp(1, MAX_PLY - 1));
@@ -264,7 +277,7 @@ impl Search {
         self.eval_stack[0] = if in_check(&self.ctx, board) {
             NO_EVAL
         } else {
-            Evaluation::evaluate(&self.ctx, board, &mut self.pawn_table)
+            self.evaluate(board)
         };
 
         // Best move of the previous iteration first.
@@ -281,10 +294,10 @@ impl Search {
                 best_move = mv;
             }
             self.move_stack[0] = mv;
-            let state = board.make_move(mv);
+            let state = self.make_move(board, mv);
             self.transposition_table.prefetch(board.hash);
             let score = self.search_child(board, depth - 1, 1, alpha, beta, first, 0);
-            board.unmake_move(mv, state);
+            self.unmake_move(board, mv, state);
 
             if self.aborted {
                 break;
@@ -352,7 +365,7 @@ impl Search {
             return if is_checkmate(&self.ctx, board) { -MATE + ply } else { 0 };
         }
         if ply >= MAX_PLY - 1 {
-            return Evaluation::evaluate(&self.ctx, board, &mut self.pawn_table);
+            return self.evaluate(board);
         }
 
         let alpha_original = alpha;
@@ -509,7 +522,7 @@ impl Search {
             }
 
             self.move_stack[ply_index] = mv;
-            let state = board.make_move(mv);
+            let state = self.make_move(board, mv);
             self.transposition_table.prefetch(board.hash);
             let new_depth = depth - 1 + extension;
 
@@ -534,7 +547,7 @@ impl Search {
             }
 
             let score = self.search_child(board, new_depth, ply + 1, alpha, beta, searched == 0, reduction);
-            board.unmake_move(mv, state);
+            self.unmake_move(board, mv, state);
             searched += 1;
 
             if self.aborted {
@@ -582,12 +595,36 @@ impl Search {
         best_score
     }
 
+    /// Static evaluation from the view of the side to move: the NNUE or the handcrafted one.
+    #[inline(always)]
+    fn evaluate(&mut self, board: &Board) -> i32 {
+        #[cfg(feature = "nnue")]
+        return self.nnue.evaluate(&NETWORK, board.side_to_move);
+        #[cfg(not(feature = "nnue"))]
+        return Evaluation::evaluate(&self.ctx, board, &mut self.pawn_table);
+    }
+
+    /// Makes a move of the search (the NNUE follows it).
+    #[inline(always)]
+    fn make_move(&mut self, board: &mut Board, mv: Move) -> IrreversibleState {
+        #[cfg(feature = "nnue")]
+        self.nnue.push(board, mv);
+        board.make_move(mv)
+    }
+
+    #[inline(always)]
+    fn unmake_move(&mut self, board: &mut Board, mv: Move, state: IrreversibleState) {
+        board.unmake_move(mv, state);
+        #[cfg(feature = "nnue")]
+        self.nnue.pop();
+    }
+
     /// The static evaluation, taken from the TT entry if it has one.
     #[inline(always)]
     fn static_eval(&mut self, board: &Board, probe: &TTProbe) -> i32 {
         match probe.hit.and_then(|hit| hit.eval) {
             Some(eval) => eval,
-            None => Evaluation::evaluate(&self.ctx, board, &mut self.pawn_table),
+            None => self.evaluate(board),
         }
     }
 
@@ -608,7 +645,7 @@ impl Search {
         }
 
         if ply >= MAX_PLY - 1 {
-            return Evaluation::evaluate(&self.ctx, board, &mut self.pawn_table);
+            return self.evaluate(board);
         }
 
         let in_check = in_check(&self.ctx, board);
@@ -685,10 +722,10 @@ impl Search {
                 }
             }
 
-            let state = board.make_move(mv);
+            let state = self.make_move(board, mv);
             self.transposition_table.prefetch(board.hash);
             let score = -self.quiescence(board, ply + 1, -beta, -alpha);
-            board.unmake_move(mv, state);
+            self.unmake_move(board, mv, state);
 
             if self.aborted {
                 return 0;

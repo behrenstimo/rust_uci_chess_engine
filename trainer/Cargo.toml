@@ -1,0 +1,19 @@
+# Trains the NNUE of the engine (src/nnue.rs) with bullet on the GPU.
+# Needs the CUDA Toolkit, with CUDA_PATH set to its install folder:
+#   cargo run --release --features cuda -- NET_ID DATA_FILE...
+# A separate package, so the engine itself builds without bullet.
+[package]
+name = "trainer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+bullet = { git = "https://github.com/jw1912/bullet", package = "bullet_lib", rev = "d8a6bee2654fa47c2ac826a5562d72287d703016" }
+
+[features]
+# Without it bullet builds against a mock device, which only checks that the code compiles.
+cuda = ["bullet/cuda"]
+
+# Not part of a workspace with the engine.
+[workspace]

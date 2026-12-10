@@ -2,3 +2,5 @@
 /releases
 /tools/target
 /tools/data
+/trainer/target
+/trainer/checkpoints

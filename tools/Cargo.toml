@@ -9,6 +9,8 @@ publish = false
 [dependencies]
 chess_engine = { path = ".." }
 rand = { version = "0.9", features = ["small_rng"] }
+# Training data format of the bullet NNUE trainer (to_bullet).
+bulletformat = "1.8"
 
 # Not part of a workspace with the engine.
 [workspace]
