@@ -74,7 +74,7 @@ impl UciHandler {
             UciCommand::Uci => {
                 self.send(UciResponse::Id {
                     name: if cfg!(feature = "nnue") {
-                        concat!("NullpointerEngine NNUE ", env!("CARGO_PKG_VERSION"))
+                        concat!("NnuePointerEngine ", env!("CARGO_PKG_VERSION"))
                     } else {
                         concat!("NullpointerEngine ", env!("CARGO_PKG_VERSION"))
                     }.into(),
