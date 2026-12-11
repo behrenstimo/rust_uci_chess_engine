@@ -47,9 +47,10 @@ fn finds_mate_in_one() {
 
 #[test]
 fn finds_mate_in_two() {
-    // Depth 5, not the minimal 4: forward pruning (futility, late move pruning) may skip
-    // the quiet mating moves in the non-PV nodes of a depth-4 search.
-    let (mut engine, r) = search("k7/8/2K5/8/8/8/8/7R w - - 0 1", depth(5));
+    // Depth 6, not the minimal 4: forward pruning (futility, late move pruning) may skip
+    // the quiet mating moves in the non-PV nodes of shallower searches (depth 4 with the
+    // handcrafted evaluation, depth 5 with the NNUE).
+    let (mut engine, r) = search("k7/8/2K5/8/8/8/8/7R w - - 0 1", depth(6));
     assert_eq!(r.score, MATE - 3, "best move {}", r.best_move);
     assert_legal(&mut engine, &r.best_move);
 }

@@ -1,5 +1,7 @@
-# Builds the engine for Windows and attaches the exe to a GitHub release
-# whenever a version tag (e.g. v1.0.0) is pushed.
+# Builds both engines for Windows and attaches the exes to a GitHub release
+# whenever a version tag (e.g. v1.0.0) is pushed:
+#   chess_engine-<tag>-...exe       handcrafted evaluation
+#   chess_engine-nnue-<tag>-...exe  NNUE evaluation (--features nnue, network nets/nnue.bin)
 name: Release
 
 on:
@@ -10,14 +12,23 @@ permissions:
   contents: write
 
 jobs:
-  windows:
+  build:
     runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+          - exe: chess_engine
+            features: ""
+          - exe: chess_engine-nnue
+            features: --features nnue
     defaults:
       run:
         shell: bash
     env:
       # AVX2/BMI2/POPCNT (Intel Haswell / AMD Zen and newer): about 3.5 % faster than the default target.
       CPU_FLAGS: -C target-cpu=x86-64-v3
+      FEATURES: ${{ matrix.features }}
+      EXE_NAME: ${{ matrix.exe }}-${{ github.ref_name }}-windows-x86-64-v3.exe
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -25,23 +36,23 @@ jobs:
           components: llvm-tools
 
       - name: Test
-        run: RUSTFLAGS="$CPU_FLAGS" cargo test --release
+        run: RUSTFLAGS="$CPU_FLAGS" cargo test --release $FEATURES
 
       - name: Normal build (reference for the PGO check)
-        run: RUSTFLAGS="$CPU_FLAGS" cargo build --release
+        run: RUSTFLAGS="$CPU_FLAGS" cargo build --release $FEATURES
 
       # Profile-guided optimization: an instrumented build runs the bench, and the
       # release build is optimized for the code paths it used (about 8 % faster).
       - name: Collect the PGO profile
         run: |
-          RUSTFLAGS="$CPU_FLAGS -Cprofile-generate=$(pwd -W)/pgo-data" cargo build --release --target-dir target/pgo-gen
+          RUSTFLAGS="$CPU_FLAGS -Cprofile-generate=$(pwd -W)/pgo-data" cargo build --release $FEATURES --target-dir target/pgo-gen
           target/pgo-gen/release/chess_engine.exe bench 13
 
       - name: PGO build
         run: |
           PROFDATA="$(rustc --print sysroot)/lib/rustlib/x86_64-pc-windows-msvc/bin/llvm-profdata.exe"
           "$PROFDATA" merge -o "$(pwd -W)/merged.profdata" pgo-data
-          RUSTFLAGS="$CPU_FLAGS -Cprofile-use=$(pwd -W)/merged.profdata" cargo build --release --target-dir target/pgo-use
+          RUSTFLAGS="$CPU_FLAGS -Cprofile-use=$(pwd -W)/merged.profdata" cargo build --release $FEATURES --target-dir target/pgo-use
 
       - name: Check that PGO did not change the search
         run: |
@@ -52,9 +63,23 @@ jobs:
           [ "$normal" = "$pgo" ] || { echo "PGO build searches differently"; exit 1; }
 
       - name: Rename exe
-        run: cp target/pgo-use/release/chess_engine.exe "chess_engine-${{ github.ref_name }}-windows-x86-64-v3.exe"
+        run: cp target/pgo-use/release/chess_engine.exe "$EXE_NAME"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.exe }}
+          path: ${{ env.EXE_NAME }}
+
+  # One release with both exes, once both builds succeeded.
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
 
       - uses: softprops/action-gh-release@v2
         with:
-          files: chess_engine-${{ github.ref_name }}-windows-x86-64-v3.exe
+          files: "*.exe"
           generate_release_notes: true
