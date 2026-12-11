@@ -284,6 +284,13 @@ mod tests {
         stack.evaluate(net, board.side_to_move)
     }
 
+    /// screlu_dot needs |w| <= 127 (see there).
+    #[cfg(feature = "nnue")]
+    #[test]
+    fn embedded_network_has_clipped_output_weights() {
+        assert!(NETWORK.output_weights.iter().all(|w| w.abs() <= 127));
+    }
+
     #[test]
     fn network_has_the_size_of_the_bullet_file() {
         let values = INPUTS * HIDDEN + HIDDEN + 2 * HIDDEN + 1;

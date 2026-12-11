@@ -1,7 +1,9 @@
 //! Trains the network of the engine's NNUE evaluation (src/nnue.rs):
 //! (768 -> HIDDEN_SIZE)x2 -> 1 with SCReLU, on positions converted by tools/to_bullet.
 //!
-//! Usage: cargo run --release --features cuda -- NET_ID DATA_FILE...
+//! Usage: cargo run --release --features cuda -- NET_ID DATA_FILE... [--superbatches N] [--wdl W]
+//! A superbatch is about 100M positions (default 40); W is the weight of the game result
+//! in the training target, the rest being the search score (default 0.5).
 //! Checkpoints go to trainer/checkpoints/NET_ID-N/; the engine uses quantised.bin from
 //! there, copied to nets/nnue.bin.
 
@@ -24,18 +26,25 @@ const SCALE: i32 = 400;
 const QA: i16 = 255;
 const QB: i16 = 64;
 
-/// Weight of the game result in the training target; the rest is the search score.
-const WDL: f32 = 0.5;
-const SUPERBATCHES: usize = 40;
-
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() < 3 {
-        eprintln!("usage: trainer NET_ID DATA_FILE...");
-        std::process::exit(1);
+    let mut superbatches = 40;
+    let mut wdl = 0.5;
+    let mut net_id = None;
+    let mut data_files = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--superbatches" => superbatches = args.next().and_then(|v| v.parse().ok()).expect("--superbatches N"),
+            "--wdl" => wdl = args.next().and_then(|v| v.parse().ok()).expect("--wdl W"),
+            _ if net_id.is_none() => net_id = Some(arg),
+            _ => data_files.push(arg),
+        }
     }
-    let net_id = &args[1];
-    let data_files: Vec<&str> = args[2..].iter().map(String::as_str).collect();
+    let Some(net_id) = net_id.filter(|_| !data_files.is_empty()) else {
+        eprintln!("usage: trainer NET_ID DATA_FILE... [--superbatches N] [--wdl W]");
+        std::process::exit(1);
+    };
+    let data_files: Vec<&str> = data_files.iter().map(String::as_str).collect();
 
     let mut trainer = ValueTrainerBuilder::default()
         .dual_perspective()
@@ -49,7 +58,7 @@ fn main() {
             SavedFormat::id("l1w").round().quantise::<i16>(QB),
             SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
         ])
-        // target = WDL * result + (1 - WDL) * sigmoid(score / SCALE)
+        // target = wdl * result + (1 - wdl) * sigmoid(score / SCALE)
         .loss_fn(|output, target| output.sigmoid().squared_error(target))
         .build(|builder, stm_inputs, ntm_inputs| {
             let l0 = builder.new_affine("l0", 768, HIDDEN_SIZE);
@@ -61,17 +70,18 @@ fn main() {
         });
 
     let schedule = TrainingSchedule {
-        net_id: net_id.clone(),
+        net_id,
         eval_scale: SCALE as f32,
         steps: TrainingSteps {
             batch_size: 16_384,
             // About 100M positions per superbatch.
             batches_per_superbatch: 6104,
             start_superbatch: 1,
-            end_superbatch: SUPERBATCHES,
+            end_superbatch: superbatches,
         },
-        wdl_scheduler: wdl::ConstantWDL { value: WDL },
-        lr_scheduler: lr::StepLR { start: 0.001, gamma: 0.1, step: 18 },
+        wdl_scheduler: wdl::ConstantWDL { value: wdl },
+        lr_scheduler: lr::CosineDecayLR { initial_lr: 0.001, final_lr: 0.001 * 0.3f32.powi(5), final_superbatch: superbatches },
+        // The last superbatch is always saved as well.
         save_rate: 10,
     };
 
