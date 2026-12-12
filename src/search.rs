@@ -599,7 +599,7 @@ impl Search {
     #[inline(always)]
     fn evaluate(&mut self, board: &Board) -> i32 {
         #[cfg(feature = "nnue")]
-        return self.nnue.evaluate(&NETWORK, board.side_to_move);
+        return self.nnue.evaluate(&NETWORK, board);
         #[cfg(not(feature = "nnue"))]
         return Evaluation::evaluate(&self.ctx, board, &mut self.pawn_table);
     }

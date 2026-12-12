@@ -1,5 +1,6 @@
 //! Trains the network of the engine's NNUE evaluation (src/nnue.rs):
-//! (768 -> HIDDEN_SIZE)x2 -> 1 with SCReLU, on positions converted by tools/to_bullet.
+//! (768 -> HIDDEN_SIZE)x2 -> 1 with SCReLU and OUTPUT_BUCKETS output buckets (by the
+//! number of pieces), on positions converted by tools/to_bullet.
 //!
 //! Usage: cargo run --release --features cuda -- NET_ID DATA_FILE... [--superbatches N] [--wdl W]
 //! A superbatch is about 100M positions (default 40); W is the weight of the game result
@@ -8,7 +9,7 @@
 //! there, copied to nets/nnue.bin.
 
 use bullet::{
-    game::inputs::Chess768,
+    game::{inputs::Chess768, outputs::MaterialCount},
     nn::optimiser::AdamW,
     trainer::{
         save::SavedFormat,
@@ -20,6 +21,8 @@ use bullet::{
 
 /// Must match HIDDEN in src/nnue.rs.
 const HIDDEN_SIZE: usize = 256;
+/// Must match OUTPUT_BUCKETS in src/nnue.rs.
+const OUTPUT_BUCKETS: usize = 8;
 /// Centipawns per unit of the network output (SCALE in src/nnue.rs).
 const SCALE: i32 = 400;
 /// Quantisation of the saved network (QA and QB in src/nnue.rs).
@@ -28,7 +31,8 @@ const QB: i16 = 64;
 
 fn main() {
     let mut superbatches = 40;
-    let mut wdl = 0.5;
+    // 0.15 tested best on 2026-12-11 (0.0, 0.3, 0.5 and 0.75 were weaker).
+    let mut wdl = 0.15;
     let mut net_id = None;
     let mut data_files = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -51,22 +55,24 @@ fn main() {
         // Clips the weights to [-1.98, 1.98], which the inference relies on.
         .optimiser(AdamW)
         .inputs(Chess768)
+        .output_buckets(MaterialCount::<OUTPUT_BUCKETS>)
         // The layout of the Network struct in src/nnue.rs.
         .save_format(&[
             SavedFormat::id("l0w").round().quantise::<i16>(QA),
             SavedFormat::id("l0b").round().quantise::<i16>(QA),
-            SavedFormat::id("l1w").round().quantise::<i16>(QB),
+            // One row of 2 * HIDDEN_SIZE weights per output bucket.
+            SavedFormat::id("l1w").round().quantise::<i16>(QB).transpose(),
             SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
         ])
         // target = wdl * result + (1 - wdl) * sigmoid(score / SCALE)
         .loss_fn(|output, target| output.sigmoid().squared_error(target))
-        .build(|builder, stm_inputs, ntm_inputs| {
+        .build(|builder, stm_inputs, ntm_inputs, output_buckets| {
             let l0 = builder.new_affine("l0", 768, HIDDEN_SIZE);
-            let l1 = builder.new_affine("l1", 2 * HIDDEN_SIZE, 1);
+            let l1 = builder.new_affine("l1", 2 * HIDDEN_SIZE, OUTPUT_BUCKETS);
 
             let stm_hidden = l0.forward(stm_inputs).screlu();
             let ntm_hidden = l0.forward(ntm_inputs).screlu();
-            l1.forward(stm_hidden.concat(ntm_hidden))
+            l1.forward(stm_hidden.concat(ntm_hidden)).select(output_buckets)
         });
 
     let schedule = TrainingSchedule {

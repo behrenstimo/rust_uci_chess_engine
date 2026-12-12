@@ -12,5 +12,9 @@ rand = { version = "0.9", features = ["small_rng"] }
 # Training data format of the bullet NNUE trainer (to_bullet).
 bulletformat = "1.8"
 
+[features]
+# Builds the tools with the NNUE evaluation (nets/nnue.bin), e.g. for datagen with the NNUE engine.
+nnue = ["chess_engine/nnue"]
+
 # Not part of a workspace with the engine.
 [workspace]

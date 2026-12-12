@@ -2,7 +2,8 @@
 //! with `--features nnue`.
 //!
 //! The network has the simple architecture of the bullet trainer (see trainer/):
-//! (768 -> HIDDEN)x2 -> 1 with SCReLU activation. The 768 inputs are the pieces on their
+//! (768 -> HIDDEN)x2 -> 1 with SCReLU activation, where the output layer has one set of
+//! weights per output bucket (by the number of pieces). The 768 inputs are the pieces on their
 //! squares, seen from both sides: each side has its own hidden layer ("accumulator"), in
 //! which its own pieces come first and the board is mirrored vertically for Black. The
 //! accumulators are updated incrementally along the search path (AccumulatorStack).
@@ -11,6 +12,9 @@ use crate::{board::{castling_rook_squares, mailbox_piece, Board}, constants::*, 
 
 /// Size of the hidden layer; must match the trained network (trainer/src/main.rs).
 pub const HIDDEN: usize = 256;
+/// Number of output buckets, chosen by the number of pieces on the board; must match the
+/// trained network (trainer/src/main.rs).
+pub const OUTPUT_BUCKETS: usize = 8;
 /// Quantisation of the feature weights and biases.
 const QA: i32 = 255;
 /// Quantisation of the output weights.
@@ -35,10 +39,11 @@ pub struct Network {
     feature_weights: [Accumulator; INPUTS],
     /// Quantised by QA.
     feature_bias: Accumulator,
-    /// Weights of the side to move first, then those of the other side; quantised by QB.
-    output_weights: [i16; 2 * HIDDEN],
-    /// Quantised by QA * QB.
-    output_bias: i16,
+    /// Per output bucket: the weights of the side to move first, then those of the other
+    /// side; quantised by QB.
+    output_weights: [[i16; 2 * HIDDEN]; OUTPUT_BUCKETS],
+    /// Per output bucket; quantised by QA * QB.
+    output_bias: [i16; OUTPUT_BUCKETS],
 }
 
 /// The network built into the engine. Does not compile if the file does not match the
@@ -85,12 +90,20 @@ impl Network {
 
     /// Evaluation in centipawns from the hidden layers of the side to move and the other side.
     #[inline(always)]
-    fn output(&self, us: &Accumulator, them: &Accumulator) -> i32 {
-        let sum = screlu_dot(us, &self.output_weights[..HIDDEN]) + screlu_dot(them, &self.output_weights[HIDDEN..]);
-        let eval = (sum / QA + i32::from(self.output_bias)) * SCALE / (QA * QB);
+    fn output(&self, us: &Accumulator, them: &Accumulator, bucket: usize) -> i32 {
+        let weights = &self.output_weights[bucket];
+        let sum = screlu_dot(us, &weights[..HIDDEN]) + screlu_dot(them, &weights[HIDDEN..]);
+        let eval = (sum / QA + i32::from(self.output_bias[bucket])) * SCALE / (QA * QB);
         // Keep clear of mate scores.
         eval.clamp(-(MATE - MAX_PLY) + 1, MATE - MAX_PLY - 1)
     }
+}
+
+/// The output bucket of a position, as bullet's MaterialCount computes it: by the number of
+/// pieces on the board (kings included), from 2 to 32.
+#[inline(always)]
+fn output_bucket(board: &Board) -> usize {
+    (board.occupied.count_ones() as usize - 2) / 32usize.div_ceil(OUTPUT_BUCKETS)
 }
 
 /// The sum of screlu(x) * w over the hidden layer, with screlu(x) = clamp(x, 0, QA)^2.
@@ -225,12 +238,13 @@ impl AccumulatorStack {
         self.top -= 1;
     }
 
-    /// Evaluation of the position on top in centipawns, from the view of `side_to_move`.
+    /// Evaluation in centipawns of `board`, the position on top, from the view of its side to move.
     #[inline(always)]
-    pub fn evaluate(&mut self, net: &Network, side_to_move: Color) -> i32 {
+    pub fn evaluate(&mut self, net: &Network, board: &Board) -> i32 {
         self.compute(net);
         let acc = &self.entries[self.top].acc;
-        net.output(&acc[side_to_move], &acc[side_to_move ^ 1])
+        let us = board.side_to_move;
+        net.output(&acc[us], &acc[us ^ 1], output_bucket(board))
     }
 
     /// Computes the hidden layers up to the top, from the last computed entry on.
@@ -273,27 +287,33 @@ mod tests {
             column.vals.iter_mut().for_each(|v| *v = rng.random_range(-100..=100));
         }
         net.feature_bias.vals.iter_mut().for_each(|v| *v = rng.random_range(-50..=150));
-        net.output_weights.iter_mut().for_each(|v| *v = rng.random_range(-127..=127));
-        net.output_bias = rng.random_range(-2000..=2000);
+        net.output_weights.iter_mut().flatten().for_each(|v| *v = rng.random_range(-127..=127));
+        net.output_bias.iter_mut().for_each(|v| *v = rng.random_range(-2000..=2000));
         net
     }
 
     fn fresh_eval(net: &Network, board: &Board) -> i32 {
         let mut stack = AccumulatorStack::new();
         stack.reset(net, board);
-        stack.evaluate(net, board.side_to_move)
+        stack.evaluate(net, board)
     }
 
     /// screlu_dot needs |w| <= 127 (see there).
     #[cfg(feature = "nnue")]
     #[test]
     fn embedded_network_has_clipped_output_weights() {
-        assert!(NETWORK.output_weights.iter().all(|w| w.abs() <= 127));
+        assert!(NETWORK.output_weights.iter().flatten().all(|w| w.abs() <= 127));
+    }
+
+    #[test]
+    fn output_buckets_cover_all_piece_counts() {
+        assert_eq!(output_bucket(&Board::from_fen("4k3/8/8/8/8/8/8/4K3 w - - 0 1")), 0);
+        assert_eq!(output_bucket(&Board::startpos()), OUTPUT_BUCKETS - 1);
     }
 
     #[test]
     fn network_has_the_size_of_the_bullet_file() {
-        let values = INPUTS * HIDDEN + HIDDEN + 2 * HIDDEN + 1;
+        let values = INPUTS * HIDDEN + HIDDEN + OUTPUT_BUCKETS * (2 * HIDDEN + 1);
         assert_eq!(std::mem::size_of::<Network>(), (2 * values).div_ceil(64) * 64);
     }
 
@@ -384,14 +404,14 @@ mod tests {
                     played.push((mv, board.make_move(mv)));
                     // Leave some positions unevaluated, to test the lazy updates.
                     if ply % 3 != 1 {
-                        assert_eq!(stack.evaluate(&net, board.side_to_move), fresh_eval(&net, &board), "{board}");
+                        assert_eq!(stack.evaluate(&net, &board), fresh_eval(&net, &board), "{board}");
                     }
                 }
                 while let Some((mv, state)) = played.pop() {
                     board.unmake_move(mv, state);
                     stack.pop();
                     if played.len() % 4 == 0 {
-                        assert_eq!(stack.evaluate(&net, board.side_to_move), fresh_eval(&net, &board), "{board}");
+                        assert_eq!(stack.evaluate(&net, &board), fresh_eval(&net, &board), "{board}");
                     }
                 }
             }
