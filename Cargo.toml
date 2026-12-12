@@ -9,3 +9,5 @@ rand = "0.9"
 [features]
 # NNUE evaluation (src/nnue.rs) in place of the handcrafted one; needs nets/nnue.bin.
 nnue = []
+# Opening book from master games (src/book/masters.tsv) in place of the lichess named openings.
+masters-book = []

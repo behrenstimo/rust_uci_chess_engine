@@ -1,10 +1,15 @@
 //! Built-in opening book, so the engine does not always play the same openings.
 //!
-//! The lines are the named openings of the lichess opening database
-//! (<https://github.com/lichess-org/chess-openings>, CC0), converted to UCI notation:
-//! one opening per row, `eco<TAB>name<TAB>moves`.
+//! Two books, chosen at compile time:
+//! - default: the named openings of the lichess opening database
+//!   (<https://github.com/lichess-org/chess-openings>, CC0), converted to UCI notation:
+//!   one opening per row, `eco<TAB>name<TAB>moves`, each row with weight 1.
+//! - feature `masters-book`: lines from master games (lichess Masters database, 2200+ FIDE,
+//!   over the board), built by tools/masters_book.py: `weight<TAB>moves` per row, so the
+//!   book plays each move about as often as the masters do.
+//!
 //! Positions are looked up by hash (transpositions are found as well). A book move is
-//! picked at random, weighted by the number of lines that play it.
+//! picked at random, weighted by the total weight of the rows that play it.
 
 use std::collections::HashMap;
 
@@ -16,7 +21,9 @@ use crate::{
     movegen::{generate_legal_moves, moves::{Move, MoveList}},
 };
 
-const OPENINGS: &str = include_str!("book/openings.tsv");
+const LICHESS_OPENINGS: &str = include_str!("book/openings.tsv");
+const MASTERS_OPENINGS: &str = include_str!("book/masters.tsv");
+const OPENINGS: &str = if cfg!(feature = "masters-book") { MASTERS_OPENINGS } else { LICHESS_OPENINGS };
 
 /// The engine itself only plays moves that at least 1/50 of the lines at a position
 /// play. This skips rare sidelines (1.g4, 2.Ke2, ...), but the book still answers them.
@@ -29,17 +36,26 @@ pub struct OpeningBook {
 
 impl OpeningBook {
     pub fn new(ctx: &Ctx) -> Self {
+        Self::from_rows(ctx, OPENINGS)
+    }
+
+    fn from_rows(ctx: &Ctx, rows: &str) -> Self {
         let mut entries: HashMap<u64, Vec<(Move, u32)>> = HashMap::new();
-        for row in OPENINGS.lines() {
-            let line = row.rsplit('\t').next().unwrap_or_default();
+        for row in rows.lines() {
+            let fields: Vec<&str> = row.split('\t').collect();
+            let (weight, line) = match fields[..] {
+                [_eco, _name, moves] => (1, moves),
+                [weight, moves] => (weight.parse::<u32>().unwrap_or_else(|_| panic!("bad weight in \"{row}\"")), moves),
+                _ => panic!("bad book row \"{row}\""),
+            };
             let mut board = Board::startpos();
             for uci in line.split_whitespace() {
                 let mv = board.parse_uci_move(uci);
                 assert!(is_legal(ctx, &board, mv), "illegal book move {uci} in \"{row}\"");
                 let moves = entries.entry(board.hash).or_default();
                 match moves.iter_mut().find(|(m, _)| *m == mv) {
-                    Some((_, weight)) => *weight += 1,
-                    None => moves.push((mv, 1)),
+                    Some((_, w)) => *w += weight,
+                    None => moves.push((mv, weight)),
                 }
                 board.make_move(mv);
             }
@@ -77,4 +93,24 @@ fn is_legal(ctx: &Ctx, board: &Board, mv: Move) -> bool {
     let mut moves = MoveList::default();
     generate_legal_moves(ctx, board, &mut moves);
     moves.moves[..moves.len].contains(&mv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both books load (every move legal) and open with one of the main first moves.
+    #[test]
+    fn both_books_load() {
+        let ctx = Ctx::init();
+        for rows in [LICHESS_OPENINGS, MASTERS_OPENINGS] {
+            let book = OpeningBook::from_rows(&ctx, rows);
+            let first: Vec<String> = book.entries[&Board::startpos().hash].iter()
+                .filter(|(_, weight)| *weight > 0)
+                .map(|(mv, _)| mv.to_uci())
+                .collect();
+            assert!(first.len() >= 3, "{first:?}");
+            assert!(first.iter().all(|mv| ["e2e4", "d2d4", "c2c4", "g1f3"].contains(&mv.as_str())), "{first:?}");
+        }
+    }
 }
